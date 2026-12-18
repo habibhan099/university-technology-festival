@@ -51,6 +51,14 @@ app.get("/", (req, res) => {
     });
 });
 
+app.use((error, req, res, next) => {
+    console.error("Unhandled API error:", error);
+    res.status(500).json({
+        error: "Internal server error",
+        detail: error && error.message ? error.message : "Unknown server error",
+    });
+});
+
 const PORT = process.env.PORT || 5000;
 
 if (require.main === module) {
