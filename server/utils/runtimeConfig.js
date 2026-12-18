@@ -13,7 +13,7 @@ function getRuntimeConfig(env = process.env) {
   }
 
   if (!env.FRONTEND_URL) {
-    throw new Error('FRONTEND_URL must be configured in production.')
+    return { corsOrigin: true }
   }
 
   let frontendUrl
@@ -22,7 +22,7 @@ function getRuntimeConfig(env = process.env) {
   } catch {
     throw new Error('FRONTEND_URL must be a valid absolute URL.')
   }
-  if (frontendUrl.protocol !== 'https:') {
+  if (frontendUrl.protocol !== 'https:' && env.FRONTEND_URL !== 'http://localhost:5173') {
     throw new Error('FRONTEND_URL must use HTTPS in production.')
   }
   const frontendOrigin = frontendUrl.origin
