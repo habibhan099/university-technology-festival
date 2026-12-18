@@ -247,3 +247,53 @@ test('Express server exports a handler without connecting to MongoDB on import',
     else process.env.JWT_SECRET = previousJwtSecret
   }
 })
+
+test('health endpoint responds without connecting to MongoDB', async () => {
+  const http = require('node:http')
+  const mongoose = require('mongoose')
+  const previousNodeEnv = process.env.NODE_ENV
+  const previousJwtSecret = process.env.JWT_SECRET
+  const originalConnect = mongoose.connect
+  let connectCalled = false
+  let server
+
+  process.env.NODE_ENV = 'test'
+  process.env.JWT_SECRET = 'test-secret'
+  mongoose.connect = () => {
+    connectCalled = true
+    return Promise.resolve(mongoose)
+  }
+
+  try {
+    const app = require('../server.js')
+    server = http.createServer(app)
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', resolve)
+    })
+
+    const address = server.address()
+    assert.ok(address && typeof address === 'object')
+    const response = await new Promise((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port: address.port, path: '/health' }, (result) => {
+        let body = ''
+        result.setEncoding('utf8')
+        result.on('data', (chunk) => { body += chunk })
+        result.on('end', () => resolve({ statusCode: result.statusCode, body }))
+      }).on('error', reject)
+    })
+
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(JSON.parse(response.body), { status: 'ok' })
+    assert.equal(connectCalled, false)
+  } finally {
+    if (server && server.listening) {
+      await new Promise((resolve) => server.close(resolve))
+    }
+    mongoose.connect = originalConnect
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = previousNodeEnv
+    if (previousJwtSecret === undefined) delete process.env.JWT_SECRET
+    else process.env.JWT_SECRET = previousJwtSecret
+  }
+})
