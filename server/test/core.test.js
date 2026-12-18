@@ -220,3 +220,30 @@ test('login limiter blocks repeated failures and resets after its window', () =>
   assert.equal(invoke().proceeded, true)
   limiter.clearFailures(request.loginRateLimitKey)
 })
+
+test('Express server exports a handler without connecting to MongoDB on import', () => {
+  const mongoose = require('mongoose')
+  const previousNodeEnv = process.env.NODE_ENV
+  const previousJwtSecret = process.env.JWT_SECRET
+  const originalConnect = mongoose.connect
+  let connectCalled = false
+
+  process.env.NODE_ENV = 'test'
+  process.env.JWT_SECRET = 'test-secret'
+  mongoose.connect = () => {
+    connectCalled = true
+    return Promise.resolve(mongoose)
+  }
+
+  try {
+    const app = require('../server.js')
+    assert.equal(typeof app, 'function')
+    assert.equal(connectCalled, false)
+  } finally {
+    mongoose.connect = originalConnect
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = previousNodeEnv
+    if (previousJwtSecret === undefined) delete process.env.JWT_SECRET
+    else process.env.JWT_SECRET = previousJwtSecret
+  }
+})

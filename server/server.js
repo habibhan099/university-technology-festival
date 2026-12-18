@@ -10,9 +10,31 @@ const { getRuntimeConfig } = require("./utils/runtimeConfig");
 
 const app = express();
 const runtimeConfig = getRuntimeConfig();
+let storeInitialization;
 
 app.use(cors({ origin: runtimeConfig.corsOrigin }));
 app.use(express.json());
+
+function ensureStoreInitialized() {
+    if (!storeInitialization) {
+        storeInitialization = initializeStore().catch((error) => {
+            storeInitialization = undefined;
+            console.error('Failed to connect to MongoDB or initialize the server:', error.message);
+            throw error;
+        });
+    }
+
+    return storeInitialization;
+}
+
+app.use(async (req, res, next) => {
+    try {
+        await ensureStoreInitialized();
+        next();
+    } catch (error) {
+        next(error);
+    }
+});
 
 app.use("/api/auth", authRoutes);
 app.use("/api/events", eventRoutes);
@@ -27,13 +49,16 @@ app.get("/", (req, res) => {
 
 const PORT = process.env.PORT || 5000;
 
-initializeStore()
-    .then(() => {
-        app.listen(PORT, () => {
-            console.log(`Server running on port ${PORT}`);
+if (require.main === module) {
+    ensureStoreInitialized()
+        .then(() => {
+            app.listen(PORT, () => {
+                console.log(`Server running on port ${PORT}`);
+            });
+        })
+        .catch(() => {
+            process.exitCode = 1;
         });
-    })
-    .catch((error) => {
-        console.error('Failed to connect to MongoDB or initialize the server:', error.message);
-        process.exitCode = 1;
-    });
+}
+
+module.exports = app;
