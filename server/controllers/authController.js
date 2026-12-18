@@ -18,35 +18,67 @@ function validateRegistration(body) {
   const password = String(body.password || '')
   const university = String(body.university || '').trim()
   const academicDivision = String(body.academicDivision || '').trim()
+  const requestedRole = body.role === 'Admin' ? 'Admin' : 'Participant'
 
   if (!name || !email || !password || !university ||
       !['A', 'B', 'C'].includes(academicDivision)) {
     return { error: 'All registration fields are required and the academic division must be A, B, or C.' }
   }
   if (!isValidEmail(email)) return { error: 'A valid email address is required.' }
-  return { name, email, password, university, academicDivision }
+  return { name, email, password, university, academicDivision, role: requestedRole }
 }
 
 async function register(req, res) {
   const values = validateRegistration(req.body)
   if (values.error) return res.status(400).json({ message: values.error })
   let user
+  let claimedAdminSlotForEmail = false
   try {
+    let role = 'Participant'
+    if (values.role === 'Admin' && !await User.exists({ role: 'Admin' })) {
+      const claim = await User.db.collection('admin_registration_claims').findOneAndUpdate(
+        { _id: 'admin-slot' },
+        { $setOnInsert: { email: values.email, claimedAt: new Date() } },
+        { upsert: true, returnDocument: 'after' },
+      )
+      if (claim.email !== values.email) {
+        return res.status(409).json({ message: 'The Admin registration slot is already being claimed.' })
+      }
+      claimedAdminSlotForEmail = true
+      role = 'Admin'
+    }
+
     user = await User.create({
       name: values.name,
       email: values.email,
       passwordHash: await bcrypt.hash(values.password, 10),
-      role: 'Participant',
+      role,
       university: values.university,
       academicDivision: values.academicDivision,
     })
   } catch (error) {
+    if (claimedAdminSlotForEmail) {
+      try {
+        await User.db.collection('admin_registration_claims').deleteOne({
+          _id: 'admin-slot',
+          email: values.email,
+        })
+      } catch {}
+    }
     if (error.code === 11000) {
       return res.status(409).json({ message: 'Email is already registered.' })
     }
     throw error
   }
   return res.status(201).json({ token: createToken(user), user: publicUser(user) })
+}
+
+async function adminRegistrationStatus(req, res) {
+  const adminExists = await User.exists({ role: 'Admin' })
+  const activeClaim = !adminExists
+    ? await User.db.collection('admin_registration_claims').findOne({ _id: 'admin-slot' })
+    : null
+  res.json({ adminAvailable: !adminExists && !activeClaim })
 }
 
 async function signIn(req, res) {
@@ -79,4 +111,4 @@ async function logout(req, res) {
   return res.json({ message: 'Signed out.' })
 }
 
-module.exports = { register, signIn, me, logout, validateRegistration }
+module.exports = { register, signIn, me, logout, adminRegistrationStatus, validateRegistration }
