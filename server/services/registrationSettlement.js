@@ -18,9 +18,9 @@ async function notify(recipientId, eventId, entryId, action, message) {
 
 function rankClaims(claims) {
   return [...claims].sort((a, b) =>
-    a.division - b.division ||
-    new Date(a.entry.submittedAt).getTime() - new Date(b.entry.submittedAt).getTime() ||
-    String(a.entry._id).localeCompare(String(b.entry._id)))
+    ({ C: 0, B: 1, A: 2 }[a.entry.divisionAtSubmission || 'A'] -
+      ({ C: 0, B: 1, A: 2 }[b.entry.divisionAtSubmission || 'A'])) ||
+    (Number(a.entry.waitSeq || 0) - Number(b.entry.waitSeq || 0)))
 }
 
 function closingEventsForClock(events, upperClock, lowerClock, processedIds = []) {
@@ -82,7 +82,7 @@ async function settleEvent(event, clock) {
     if (vacancies <= 0) return
     const waiting = await Registration.find({ eventId: event._id, status: 'Waiting' }).session(session)
     const ranked = []
-    for (const entry of waiting) ranked.push({ entry, division: await priorityDivision(entry) })
+    for (const entry of waiting) ranked.push({ entry, division: ({ C: 0, B: 1, A: 2 }[entry.divisionAtSubmission || 'A']) })
     for (const { entry } of rankClaims(ranked)) {
       if (vacancies <= 0) break
       if (!await claimEligible(entry)) continue

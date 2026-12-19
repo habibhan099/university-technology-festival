@@ -13,6 +13,7 @@ const Invitation = require('../models/Invitation')
 const ParticipantAllowance = require('../models/ParticipantAllowance')
 const EntryMember = require('../models/EntryMember')
 const TeamMembership = require('../models/TeamMembership')
+const WaitSequence = require('../models/WaitSequence')
 const {
   registerWorkshop,
   submitTeam,
@@ -353,4 +354,43 @@ test('TeamMembership prevents one participant in two competition teams', { timeo
   assert.equal(first.statusCode, 201)
   assert.equal(second.statusCode, 409)
   assert.equal(await TeamMembership.countDocuments({ competition: event._id, member: participantId, active: true }), 1)
+})
+
+test('strict waiting sequence orders same-minute requests by division and waitSeq', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Notification.init(), ParticipantAllowance.init(), EntryMember.init(), WaitSequence.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const event = await Event.create({
+    code: 'SEQ', title: 'Sequence', description: 'Test', format: 'Workshop',
+    capacity: 1, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 1, published: true, ownerId,
+  })
+  await Registration.create({
+    eventId: event._id, participantId: new mongoose.Types.ObjectId(), roster: [new mongoose.Types.ObjectId()],
+    type: 'Individual', status: 'Confirmed', submittedAt: new Date(), paymentStatus: 'NotRequired',
+  })
+  const a = new mongoose.Types.ObjectId()
+  const b = new mongoose.Types.ObjectId()
+  const c = new mongoose.Types.ObjectId()
+  for (const [id, division] of [[a, 'A'], [b, 'B'], [c, 'C']]) {
+    const res = await response()
+    await registerWorkshop({
+      params: { code: event.code },
+      user: { _id: id, academicDivision: division },
+    }, res)
+  }
+  const waiting = await Registration.find({ eventId: event._id, status: 'Waiting' }).sort({ waitSeq: 1 })
+  assert.deepEqual(waiting.map((entry) => entry.divisionAtSubmission), ['A', 'B', 'C'])
+  const { rankClaims } = require('../services/registrationSettlement')
+  const ranked = rankClaims(waiting.map((entry) => ({ entry }))).map(({ entry }) => entry.divisionAtSubmission)
+  assert.deepEqual(ranked, ['C', 'B', 'A'])
 })

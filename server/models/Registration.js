@@ -15,6 +15,9 @@ const registrationSchema = new mongoose.Schema(
       default: 'Waiting',
     },
     submittedAt: { type: Date, default: Date.now },
+    waitSeq: { type: Number },
+    divisionAtSubmission: { type: String, enum: ['A', 'B', 'C'] },
+    captainAtSubmission: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     confirmedAt: Date,
     withdrawnAt: Date,
     withdrawalReason: String,
@@ -31,6 +34,7 @@ const registrationSchema = new mongoose.Schema(
 registrationSchema.index({ eventId: 1, participantId: 1 })
 registrationSchema.index({ eventId: 1, status: 1, submittedAt: 1 })
 registrationSchema.index({ eventId: 1, roster: 1, status: 1 })
+registrationSchema.index({ eventId: 1, status: 1, divisionAtSubmission: 1, waitSeq: 1 })
 registrationSchema.index(
   { activeKey: 1 },
   { unique: true, partialFilterExpression: { activeKey: { $exists: true } } },

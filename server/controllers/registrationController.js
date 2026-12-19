@@ -9,6 +9,7 @@ const User = require('../models/User')
 const ParticipantAllowance = require('../models/ParticipantAllowance')
 const EntryMember = require('../models/EntryMember')
 const TeamMembership = require('../models/TeamMembership')
+const WaitSequence = require('../models/WaitSequence')
 const { runTransaction } = require('../utils/transactions')
 const {
   notify,
@@ -105,10 +106,22 @@ async function registerWorkshop(req, res) {
         type: 'Individual',
         status,
         submittedAt: new Date(),
+        waitSeq: undefined,
+        divisionAtSubmission: req.user.academicDivision,
+        captainAtSubmission: req.user._id,
         activeKey: `event:${event._id}:participant:${req.user._id}`,
         confirmedAt: status === 'Confirmed' ? new Date(festival.clock) : undefined,
         paymentStatus: 'NotRequired',
       }], { session })
+      if (status === 'Waiting') {
+        const counter = await WaitSequence.findOneAndUpdate(
+          { _id: 'global' },
+          { $inc: { value: 1 } },
+          { upsert: true, new: true, session },
+        )
+        created.waitSeq = counter.value
+        await created.save({ session })
+      }
       await EntryMember.create([{
         entry: created._id,
         event: event._id,
@@ -308,10 +321,22 @@ async function submitTeam(req, res) {
         type: 'Team',
         status,
         submittedAt: new Date(),
+        waitSeq: undefined,
+        divisionAtSubmission: (await User.findById(team.captainId).session(session))?.academicDivision,
+        captainAtSubmission: team.captainId,
         activeKey: `event:${event._id}:team:${team._id}`,
         confirmedAt: status === 'Confirmed' ? new Date(festival.clock) : undefined,
         paymentStatus: 'NotRequired',
       }], { session })
+      if (status === 'Waiting') {
+        const counter = await WaitSequence.findOneAndUpdate(
+          { _id: 'global' },
+          { $inc: { value: 1 } },
+          { upsert: true, new: true, session },
+        )
+        entry.waitSeq = counter.value
+        await entry.save({ session })
+      }
       await EntryMember.create(team.memberIds.map((user) => ({
         entry: entry._id,
         event: event._id,
