@@ -18,7 +18,7 @@ let storeInitialization;
 app.use(cors({ origin: runtimeConfig.corsOrigin }));
 app.use(express.json());
 
-app.get("/health", (req, res) => {
+app.get(["/health", "/api/health"], (req, res) => {
     res.json({ status: "ok" });
 });
 

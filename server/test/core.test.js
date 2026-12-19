@@ -279,8 +279,8 @@ test('health endpoint responds without connecting to MongoDB', async () => {
 
     const address = server.address()
     assert.ok(address && typeof address === 'object')
-    const response = await new Promise((resolve, reject) => {
-      http.get({ host: '127.0.0.1', port: address.port, path: '/health' }, (result) => {
+    const request = (path) => new Promise((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port: address.port, path }, (result) => {
         let body = ''
         result.setEncoding('utf8')
         result.on('data', (chunk) => { body += chunk })
@@ -288,8 +288,11 @@ test('health endpoint responds without connecting to MongoDB', async () => {
       }).on('error', reject)
     })
 
-    assert.equal(response.statusCode, 200)
-    assert.deepEqual(JSON.parse(response.body), { status: 'ok' })
+    for (const path of ['/health', '/api/health']) {
+      const response = await request(path)
+      assert.equal(response.statusCode, 200)
+      assert.deepEqual(JSON.parse(response.body), { status: 'ok' })
+    }
     assert.equal(connectCalled, false)
   } finally {
     if (server && server.listening) {
