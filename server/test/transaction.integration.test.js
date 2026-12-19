@@ -521,3 +521,48 @@ test('confirmed withdrawal releases capacity and allowance then promotes waiting
   assert.equal((await ParticipantAllowance.findOne({ userId: confirmedUser })).confirmedCount, 0)
   assert.equal((await Registration.findById(waitingEntry._id)).status, 'Confirmed')
 })
+
+test('blocked claim becomes eligible after another confirmed withdrawal', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Notification.init(), ParticipantAllowance.init(), EntryMember.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const participantId = new mongoose.Types.ObjectId()
+  await ParticipantAllowance.create({ userId: participantId, confirmedCount: 5 })
+  const waitingEvent = await Event.create({
+    code: 'BLOCK', title: 'Blocked', description: 'Test', format: 'Workshop',
+    capacity: 1, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 0, published: true, ownerId,
+  })
+  const withdrawEvent = await Event.create({
+    code: 'WITHDRAW', title: 'Withdraw', description: 'Test', format: 'Workshop',
+    capacity: 1, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 1, published: true, ownerId,
+  })
+  const blocked = await Registration.create({
+    eventId: waitingEvent._id, participantId, roster: [participantId], type: 'Individual',
+    status: 'Waiting', submittedAt: new Date(), waitSeq: 1, divisionAtSubmission: 'C', paymentStatus: 'NotRequired',
+  })
+  const withdrawEntryRecord = await Registration.create({
+    eventId: withdrawEvent._id, participantId, roster: [participantId], type: 'Individual',
+    status: 'Confirmed', submittedAt: new Date(), confirmedAt: new Date(), paymentStatus: 'NotRequired',
+  })
+  for (let i = 0; i < 4; i += 1) {
+    await Registration.create({
+      eventId: withdrawEvent._id, participantId: new mongoose.Types.ObjectId(), roster: [new mongoose.Types.ObjectId()],
+      type: 'Individual', status: 'Confirmed', submittedAt: new Date(), paymentStatus: 'NotRequired',
+    })
+  }
+  const res = await response()
+  await withdrawEntry({ params: { entryId: withdrawEntryRecord._id }, user: { _id: participantId, role: 'Participant' }, body: {} }, res)
+  assert.equal(res.statusCode, 200)
+  assert.equal((await Registration.findById(blocked._id)).status, 'Confirmed')
+})
