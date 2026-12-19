@@ -21,6 +21,7 @@
     "mongoose": "^9.13.6"
   },
   "devDependencies": {
+    "mongodb-memory-server": "^12.1.0",
     "nodemon": "^3.1.14"
   }
 }
