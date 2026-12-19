@@ -11,6 +11,9 @@ const roleLinks = {
     { to: '/organizer-dashboard', label: 'Organizer Dashboard', icon: 'dashboard' },
     { to: '/manage-events', label: 'Manage Events', icon: 'manage' },
   ],
+  Judge: [
+    { to: '/judge-dashboard', label: 'Judge Dashboard', icon: 'dashboard' },
+  ],
   Admin: [
     { to: '/admin-dashboard', label: 'Admin Dashboard', icon: 'dashboard' },
     { to: '/users', label: 'Users', icon: 'users' },

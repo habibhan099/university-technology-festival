@@ -1,0 +1,4 @@
+const mongoose = require('mongoose')
+const schema = new mongoose.Schema({ eventId: { type: mongoose.Schema.Types.ObjectId, ref: 'Event', required: true, index: true }, entryId: { type: mongoose.Schema.Types.ObjectId, ref: 'Registration', required: true }, judgeId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true }, draft: { design: Number, execution: Number, impact: Number }, submitted: { design: Number, execution: Number, impact: Number }, versions: [{ scores: { design: Number, execution: Number, impact: Number }, submittedAt: Date, authorId: mongoose.Schema.Types.ObjectId }], submittedAt: Date, lockedAt: Date }, { timestamps: true })
+schema.index({ eventId: 1, entryId: 1, judgeId: 1 }, { unique: true })
+module.exports = mongoose.models.Evaluation || mongoose.model('Evaluation', schema)

@@ -6,6 +6,7 @@ import AdminDashboard from './pages/AdminDashboard'
 import EventDetails from './pages/EventDetails'
 import Events from './pages/Events'
 import Home from './pages/Home'
+import JudgeDashboard from './pages/JudgeDashboard'
 import ManageEvents from './pages/ManageEvents'
 import MyProfile from './pages/MyProfile'
 import OrganizerDashboard from './pages/OrganizerDashboard'
@@ -60,6 +61,7 @@ function App() {
                 </ProtectedRoute>
               }
             />
+            <Route path="/judge-dashboard" element={<ProtectedRoute roles={['Judge']}><JudgeDashboard /></ProtectedRoute>} />
             <Route
               path="/admin-dashboard"
               element={

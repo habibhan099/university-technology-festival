@@ -63,32 +63,58 @@ async function advanceClock(req, res) {
   if (!clock) {
     return res.status(400).json({ message: 'A valid clock is required.' })
   }
-  const festival = await getFestival()
-  const current = new Date(festival.clock).getTime()
-  if (clock.getTime() <= current) {
-    return res.status(400).json({ message: 'The clock can only advance to a later date and time.' })
-  }
-  if (clock.getTime() > getFestivalEnd(festival.firstDate).getTime()) {
-    return res.status(400).json({ message: 'The clock cannot be after the three-day festival.' })
+
+  let outcome
+  try {
+    outcome = await runTransaction(async (session) => {
+      const current = await Festival.findById('festival').session(session)
+      if (!current) throw Object.assign(new Error('Festival configuration was not found.'), { statusCode: 404 })
+
+      const currentTime = new Date(current.clock).getTime()
+      const requestedTime = clock.getTime()
+      if (requestedTime < currentTime) {
+        throw Object.assign(new Error('The clock can only advance to a later date and time.'), { statusCode: 400 })
+      }
+      if (requestedTime > getFestivalEnd(current.firstDate).getTime()) {
+        throw Object.assign(new Error('The clock cannot be after the three-day festival.'), { statusCode: 400 })
+      }
+
+      const invalidEvent = await Event.findOne({
+        closing: { $gte: parsePakistanDate(current.firstDate) },
+      }).session(session)
+      if (invalidEvent) {
+        throw Object.assign(new Error('The clock change would invalidate an existing event.'), { statusCode: 400 })
+      }
+
+      if (requestedTime === currentTime) {
+        throw Object.assign(new Error('The clock is already set to the requested date and time.'), { statusCode: 400 })
+      }
+
+      // Compare-and-set inside the transaction prevents two administrators from
+      // overwriting one another with stale festival-clock reads.
+      const updated = await Festival.findOneAndUpdate(
+        { _id: 'festival', clock: current.clock },
+        { $set: { clock } },
+        { new: true, session },
+      )
+      if (!updated) {
+        throw Object.assign(new Error('The festival clock changed concurrently. Refresh and retry.'), { statusCode: 409 })
+      }
+      return { festival: updated, previousClock: new Date(current.clock), replay: false }
+    })
+  } catch (error) {
+    if (error.statusCode) return res.status(error.statusCode).json({ message: error.message })
+    if (error.code === 112 || error.errorLabels?.includes?.('TransientTransactionError')) {
+      return res.status(409).json({ message: 'The festival clock changed concurrently. Refresh and retry.' })
+    }
+    throw error
   }
 
-  const invalidEvent = await Event.exists({
-    closing: { $gte: parsePakistanDate(festival.firstDate) },
-  })
-  if (invalidEvent) {
-    return res.status(400).json({ message: 'The clock change would invalidate an existing event.' })
-  }
-
-  const previousClock = new Date(festival.clock)
-  await runTransaction(async (session) => {
-    const current = await getFestival()
-    if (clock.getTime() <= new Date(current.clock).getTime()) return
-    await Festival.updateOne({ _id: 'festival' }, { $set: { clock } }, { session })
-  })
-  festival.clock = clock
-  await processClockClosings(clock, previousClock)
-  await settleOpenEvents(clock)
-  return res.json(publicFestival(festival))
+  // Both workers are safe to retry: closing events are tracked as processed,
+  // and settlement only promotes eligible claims while capacity remains.
+  await processClockClosings(outcome.festival.clock, outcome.previousClock)
+  await settleOpenEvents(outcome.festival.clock)
+  return res.json(publicFestival(outcome.festival))
 }
 
 module.exports = { getFestival: getFestivalDetails, config, advanceClock }

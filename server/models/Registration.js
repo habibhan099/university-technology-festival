@@ -15,6 +15,7 @@ const registrationSchema = new mongoose.Schema(
       default: 'Waiting',
     },
     submittedAt: { type: Date, default: Date.now },
+    submissionSeq: { type: Number },
     waitSeq: { type: Number },
     divisionAtSubmission: { type: String, enum: ['A', 'B', 'C'] },
     captainAtSubmission: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
@@ -30,11 +31,9 @@ const registrationSchema = new mongoose.Schema(
     withdrawnAt: Date,
     withdrawalReason: String,
     withdrawnBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
-    paymentStatus: {
-      type: String,
-      enum: ['NotRequired', 'Unpaid'],
-      required: true,
-    },
+    paymentStatus: { type: String, enum: ['NotRequired', 'Unpaid', 'Pending', 'PartiallyPaid', 'Paid', 'RefundDue', 'Refunded'], required: true },
+    invoice: { originalFee: Number, discountPercent: Number, charge: Number, confirmedAt: Date, verifiedAmount: { type: Number, default: 0 }, refundEntitlement: { type: Number, default: 0 }, refundedAmount: { type: Number, default: 0 }, voidedBalance: { type: Number, default: 0 } },
+    cancellationWithdrawal: { type: Boolean, default: false },
   },
   { timestamps: true },
 )

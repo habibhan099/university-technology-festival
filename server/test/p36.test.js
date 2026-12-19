@@ -4,7 +4,7 @@ const {
   rankClaims,
   closingEventsForClock,
   isOpen,
-} = require('../services/registrationSettlement')
+} = require('../utils/festivalRules')
 
 test('waiting claims are ordered by division snapshot and wait sequence', () => {
   const claims = [

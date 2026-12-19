@@ -9,8 +9,8 @@ async function createUser(req, res) {
   const password = String(req.body.password || '')
   const role = String(req.body.role || '')
 
-  if (!name || !isValidEmail(email) || !password || !['Organizer', 'Judge'].includes(role)) {
-    return res.status(400).json({ message: 'Name, valid email, password, and a valid role are required.' })
+  if (!name || !isValidEmail(email) || password.length < 8 || password.length > 128 || !['Organizer', 'Judge'].includes(role)) {
+    return res.status(400).json({ message: 'Name, valid email, password (8–128 characters), and a valid role are required.' })
   }
   try {
     const passwordHash = await bcrypt.hash(password, 10)

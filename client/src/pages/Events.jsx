@@ -10,18 +10,24 @@ const defaultFilters = {
   state: '',
   sort: 'default',
   page: 1,
+  day: '',
+  venue: '',
 }
 
 export default function Events() {
   const [filters, setFilters] = useState(defaultFilters)
   const [data, setData] = useState({ items: [], total: 0, pages: 1 })
   const [error, setError] = useState('')
+  const [venues, setVenues] = useState([])
+  useEffect(() => { apiRequest('/festival/venues').then(data => setVenues(data.items || [])).catch(() => {}) }, [])
 
   useEffect(() => {
     const params = new URLSearchParams()
     if (filters.search.trim()) params.set('search', filters.search.trim())
     if (filters.format) params.set('format', filters.format)
     if (filters.state) params.set('state', filters.state)
+    if (filters.day) params.set('day', filters.day)
+    if (filters.venue) params.set('venue', filters.venue)
     if (filters.sort !== 'default') params.set('sort', filters.sort)
     params.set('page', String(filters.page))
 
@@ -65,7 +71,10 @@ export default function Events() {
           <option value="Upcoming">Upcoming</option>
           <option value="Open">Open</option>
           <option value="Closed">Closed</option>
+          <option value="Cancelled">Cancelled</option>
         </select>
+        <select aria-label="Festival day filter" value={filters.day} onChange={event => changeFilter('day', event.target.value)}><option value="">All festival days</option><option value="1">Day 1</option><option value="2">Day 2</option><option value="3">Day 3</option></select>
+        <select aria-label="Venue filter" value={filters.venue} onChange={event => changeFilter('venue', event.target.value)}><option value="">All venues</option>{venues.map(venue => <option key={venue._id} value={venue._id}>{venue.code} — {venue.name}</option>)}</select>
         <select aria-label="Sort events" value={filters.sort} onChange={(event) => changeFilter('sort', event.target.value)}>
           <option value="default">Default order</option>
           <option value="fee-asc">Fee: low to high</option>
@@ -89,6 +98,7 @@ export default function Events() {
             <h2><Link to={`/events/${event.code}`}>{event.title}</Link></h2>
             <p className="event-format">{event.format}</p>
             <div className="event-card-details">
+              <div><span>Remaining places</span><strong>{event.availableSeats}</strong></div>
               <div><span>Registration fee</span><strong>{formatFee(event.fee)}</strong></div>
               <div><span>Closing time</span><strong>{formatDateTime(event.closing)}</strong></div>
             </div>

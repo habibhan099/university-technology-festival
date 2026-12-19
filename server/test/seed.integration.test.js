@@ -24,6 +24,10 @@ test('P36 seed is repeatable and assigns roles/events correctly', { timeout: 180
   process.env.SEED_ORGANIZER_B_PASSWORD = 'org-b-password'
   process.env.SEED_PARTICIPANT_EMAIL = 'seed-participant@example.test'
   process.env.SEED_PARTICIPANT_PASSWORD = 'participant-password'
+  for (let i = 1; i <= 3; i += 1) {
+    process.env[`SEED_JUDGE_${i}_EMAIL`] = `seed-judge-${i}@example.test`
+    process.env[`SEED_JUDGE_${i}_PASSWORD`] = `judge-${i}-password`
+  }
 
   await seed(replSet.getUri())
   await seed(replSet.getUri())

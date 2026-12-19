@@ -180,6 +180,11 @@ test('JWT secret has no fallback and production requires a strong secret', () =>
       JWT_SECRET: secret,
       FRONTEND_URL: 'https://festival.example/app',
     }), { corsOrigin: 'https://festival.example' })
+    assert.deepEqual(getRuntimeConfig({
+      NODE_ENV: 'production',
+      JWT_SECRET: secret,
+      VERCEL_PROJECT_PRODUCTION_URL: 'festival.example',
+    }), { corsOrigin: 'https://festival.example' })
   } finally {
     if (previous === undefined) delete process.env.JWT_SECRET
     else process.env.JWT_SECRET = previous

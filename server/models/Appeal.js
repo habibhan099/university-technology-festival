@@ -1,0 +1,4 @@
+const mongoose = require('mongoose')
+const schema = new mongoose.Schema({ eventId: { type: mongoose.Schema.Types.ObjectId, ref: 'Event', required: true }, entryId: { type: mongoose.Schema.Types.ObjectId, ref: 'Registration', required: true }, captainId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true }, criterion: { type: String, enum: ['Design','Execution','Impact'], required: true }, grounds: { type: String, required: true }, rankingVersion: { type: Number, required: true }, reviewedRankingVersion: Number, status: { type: String, enum: ['Pending','Accepted','Rejected'], default: 'Pending' }, decision: String, decidedBy: mongoose.Schema.Types.ObjectId, decidedAt: Date, certifiedScore: { type: Number, min: 0, max: 100 } }, { timestamps: true })
+schema.index({ eventId: 1, entryId: 1 }, { unique: true })
+module.exports = mongoose.models.Appeal || mongoose.model('Appeal', schema)

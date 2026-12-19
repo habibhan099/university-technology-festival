@@ -1,8 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import Icon from '../components/Icons'
 import { useAuth } from '../context/AuthContext'
-import { apiRequest } from '../services/api'
 
 export default function Register() {
   const { register } = useAuth()
@@ -13,35 +12,15 @@ export default function Register() {
     password: '',
     university: '',
     academicDivision: '',
-    role: 'Participant',
   })
   const [error, setError] = useState('')
-  const [adminAvailable, setAdminAvailable] = useState(false)
-  const [checkingAdminAvailability, setCheckingAdminAvailability] = useState(true)
-
-  useEffect(() => {
-    apiRequest('/auth/admin-registration-status')
-      .then(({ adminAvailable: available }) => {
-        setAdminAvailable(Boolean(available))
-        if (!available) setForm((current) => ({ ...current, role: 'Participant' }))
-      })
-      .catch(() => setAdminAvailable(false))
-      .finally(() => setCheckingAdminAvailability(false))
-  }, [])
 
   const submit = async (event) => {
     event.preventDefault()
     setError('')
     try {
-      const user = await register({
-        ...form,
-        role: adminAvailable ? form.role : 'Participant',
-      })
-      const destinations = {
-        Participant: '/participant-dashboard',
-        Admin: '/admin-dashboard',
-      }
-      navigate(destinations[user.role] || '/participant-dashboard', { replace: true })
+      await register({ ...form, role: 'Participant' })
+      navigate('/participant-dashboard', { replace: true })
     } catch (requestError) {
       setError(requestError.message)
     }
@@ -63,15 +42,6 @@ export default function Register() {
           <label>Name<input required autoComplete="name" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label>
           <label>Email<input type="email" required autoComplete="email" value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} /></label>
           <label>Password<input type="password" required autoComplete="new-password" value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} /></label>
-          {!checkingAdminAvailability && adminAvailable && (
-            <label>Register as
-              <select value={form.role} onChange={(event) => setForm({ ...form, role: event.target.value })}>
-                <option value="Participant">User</option>
-                <option value="Admin">Admin</option>
-              </select>
-            </label>
-          )}
-
           <label>University<input required value={form.university} onChange={(event) => setForm({ ...form, university: event.target.value })} /></label>
           <label>Academic Division
             <select required value={form.academicDivision} onChange={(event) => setForm({ ...form, academicDivision: event.target.value })}>

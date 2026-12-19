@@ -16,6 +16,8 @@ export default function ParticipantDashboard() {
   const [unreadCount, setUnreadCount] = useState(0)
   const [allowance, setAllowance] = useState(null)
   const [error, setError] = useState('')
+  const [statements, setStatements] = useState({})
+  const [paymentForms, setPaymentForms] = useState({})
 
   useEffect(() => {
     Promise.all([
@@ -29,7 +31,7 @@ export default function ParticipantDashboard() {
       .then(([profileData, eventData, entryData, notificationData, invitationData, teamData]) => {
         setProfile(profileData)
         setEvents(eventData.items)
-        setEntries(entryData.entries)
+        setEntries([...(entryData.confirmedSessions || []), ...(entryData.waitingEntries || []), ...(entryData.unscheduledEntries || []), ...entryData.entries.filter(e => !['Confirmed','Waiting','Claiming'].includes(e.status))])
         setAllowance(entryData.remainingAllowance)
         setNotifications(notificationData.items)
         setInvitations(invitationData.received || [])
@@ -39,6 +41,10 @@ export default function ParticipantDashboard() {
       })
       .catch((requestError) => setError(requestError.message))
   }, [])
+
+  const loadStatement = async (id) => { try { const data = await apiRequest(`/registrations/entries/${id}/statement`); setStatements(current => ({ ...current, [id]: data })); setPaymentForms(current => ({ ...current, [id]: { amount: data.balance, reference: '' } })); setError('') } catch (e) { setError(e.message) } }
+  const entryGroup = (entry) => entry.status === 'Confirmed' && entry.eventId?.venueId ? 'Confirmed sessions (time order)' : ['Waiting','Claiming'].includes(entry.status) ? 'Waiting list entries' : entry.status === 'Confirmed' ? 'Unscheduled commitments' : 'Registration history'
+  const submitPayment = async (id) => { try { await apiRequest(`/registrations/entries/${id}/payments`, { method: 'POST', body: JSON.stringify(paymentForms[id]) }); await loadStatement(id) } catch (e) { setError(e.message) } }
 
   return (
     <DashboardShell
@@ -67,10 +73,27 @@ export default function ParticipantDashboard() {
       <div className="section-heading">
         <div><h2>Registration entries</h2><p>Confirmed, waiting-list and historical entries.</p></div>
       </div>
-      {entries.map((entry) => (
-        <article className="panel" key={entry._id} style={{ marginBottom: 12 }}>
-          <strong>{entry.eventId?.code || entry.eventId}</strong> — {entry.type} — {entry.status}
-        </article>
+      {entries.map((entry, index) => (
+        <div key={entry._id}>{(index === 0 || entryGroup(entries[index - 1]) !== entryGroup(entry)) && <h3>{entryGroup(entry)}</h3>}<article className="panel" style={{ marginBottom: 12 }}>
+          <strong>{entry.eventId?.code || entry.eventId}</strong> — {entry.type} — {entry.status}<p className="muted">Entry ID: {entry._id}</p>
+          {entry.status === 'Confirmed' && entry.eventId?.venueId && <p>Confirmed session · Day {entry.eventId.festivalDay} · {entry.eventId.venueId.name} · {entry.eventId.sessionStart}–{entry.eventId.sessionEnd}</p>}
+          {entry.status === 'Confirmed' && !entry.eventId?.venueId && <p>Confirmed · Unscheduled commitment</p>}
+          {['Waiting','Claiming'].includes(entry.status) && <p>Waiting list · original queue order retained</p>}
+          <button className="button secondary" type="button" onClick={() => loadStatement(entry._id)}>View invoice / statement</button>{' '}
+          {['Confirmed','Waiting','Claiming'].includes(entry.status) && !entry.eventId?.attendanceOpenedAt && <button className="button danger" type="button" onClick={async () => {
+            if (!window.confirm(`Withdraw your ${entry.eventId?.code || 'event'} entry?`)) return
+            try {
+              await apiRequest(`/registrations/entries/${entry._id}/withdraw`, { method: 'POST', body: JSON.stringify({}) })
+              setEntries(current => current.map(item => item._id === entry._id ? { ...item, status: 'Withdrawn' } : item))
+              const refreshed = await apiRequest('/registrations/mine')
+              setAllowance(refreshed.remainingAllowance)
+              await loadStatement(entry._id)
+              setError('')
+            } catch (withdrawError) { setError(withdrawError.message) }
+          }}>Withdraw entry</button>}
+          {statements[entry._id] && !statements[entry._id].invoice && <p>No invoice is issued while this entry is waiting or has no confirmed charge.</p>}
+          {statements[entry._id]?.invoice && <div className="panel" style={{ marginTop: 10 }}><p>Original fee: PKR {statements[entry._id].invoice.originalFee} · Discount: {statements[entry._id].invoice.discountPercent}% · Charge: PKR {statements[entry._id].invoice.charge}</p><p>Verified: PKR {statements[entry._id].invoice.verifiedAmount} · Balance: PKR {statements[entry._id].balance} · Voided balance: PKR {statements[entry._id].invoice.voidedBalance || 0}</p><p>Refund entitlement: PKR {statements[entry._id].invoice.refundEntitlement} · Refunded installments: PKR {statements[entry._id].invoice.refundedAmount} · Refund still due: PKR {statements[entry._id].refundDue}</p><h3>Payment history</h3>{statements[entry._id].payments.map(payment => <p key={payment._id}>{payment.reference} · PKR {payment.amount} · {payment.status}</p>)}{statements[entry._id].balance > 0 && <div className="stack"><label>Payment amount<input type="number" min="1" value={paymentForms[entry._id]?.amount || ''} onChange={e => setPaymentForms(current => ({ ...current, [entry._id]: { ...current[entry._id], amount: Number(e.target.value) } }))} /></label><label>Simulated payment reference<input value={paymentForms[entry._id]?.reference || ''} onChange={e => setPaymentForms(current => ({ ...current, [entry._id]: { ...current[entry._id], reference: e.target.value } }))} /></label><button className="button" type="button" onClick={() => submitPayment(entry._id)}>Submit simulated payment</button></div>}</div>}
+        </article></div>
       ))}
       {!entries.length && <div className="empty-state"><Icon name="ticket" size={28} /><p>You have no festival entries yet.</p></div>}
       <div className="section-heading">

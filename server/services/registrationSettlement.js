@@ -6,7 +6,11 @@ const Notification = require('../models/Notification')
 const User = require('../models/User')
 const Festival = require('../models/Festival')
 const ParticipantAllowance = require('../models/ParticipantAllowance')
+const AuditLog = require('../models/AuditLog')
 const { runTransaction } = require('../utils/transactions')
+const { invoiceFor } = require('../utils/invoice')
+const { memberScheduleConflict } = require('../utils/memberScheduleConflict')
+const { rankClaims, sortOpenEvents, isOpen, closingEventsForClock } = require('../utils/festivalRules')
 
 async function notify(recipientId, eventId, entryId, action, message) {
   const dedupeKey = [recipientId, eventId || 'none', entryId || 'none', action].join(':')
@@ -15,25 +19,6 @@ async function notify(recipientId, eventId, entryId, action, message) {
   } catch (error) {
     if (error.code !== 11000) throw error
   }
-}
-
-function rankClaims(claims) {
-  return [...claims].sort((a, b) =>
-    ({ C: 0, B: 1, A: 2 }[a.entry.divisionAtSubmission || 'A'] -
-      ({ C: 0, B: 1, A: 2 }[b.entry.divisionAtSubmission || 'A'])) ||
-    (Number(a.entry.waitSeq || 0) - Number(b.entry.waitSeq || 0)))
-}
-
-function closingEventsForClock(events, upperClock, lowerClock, processedIds = []) {
-  const upper = new Date(upperClock).getTime()
-  const lower = lowerClock ? new Date(lowerClock).getTime() : null
-  const processed = new Set(processedIds.map(String))
-  return events.filter((event) => {
-    const closing = new Date(event.closing).getTime()
-    return closing <= upper &&
-      (lower === null || closing > lower) &&
-      !processed.has(String(event._id))
-  })
 }
 
 async function confirmedCount(userId, session) {
@@ -45,50 +30,46 @@ async function confirmedCount(userId, session) {
   return query
 }
 
-function isOpen(event, clock) {
-  const now = new Date(clock).getTime()
-  return now >= new Date(event.opening).getTime() && now < new Date(event.closing).getTime()
-}
-
 async function claimRoster(entry) {
   if (entry.roster?.length) return entry.roster.map(String)
   if (entry.participantId) return [String(entry.participantId)]
   return []
 }
 
-async function claimEligible(entry) {
-  for (const memberId of await claimRoster(entry)) {
-    const allowance = await ParticipantAllowance.findOne({ userId: memberId }).catch(() => null)
-    if (allowance && allowance.confirmedCount >= 5) return false
-    if (!allowance && await confirmedCount(memberId) >= 5) return false
+async function claimEligible(entry, event, session) {
+  const roster = await claimRoster(entry)
+  if (await memberScheduleConflict(event, roster, session)) return false
+  for (const memberId of roster) {
+    let allowance = await ParticipantAllowance.findOne({ userId: memberId }).session(session)
+    if (!allowance) {
+      const derived = await confirmedCount(memberId, session)
+      allowance = await ParticipantAllowance.findOneAndUpdate(
+        { userId: memberId },
+        { $setOnInsert: { confirmedCount: derived } },
+        { upsert: true, new: true, session },
+      )
+    }
+    if (allowance.confirmedCount >= 5) return false
   }
   return true
 }
 
-async function priorityDivision(entry) {
-  let captainId = entry.originalCaptainId || entry.participantId
-  if (!captainId && entry.teamId) {
-    const team = await Team.findById(entry.teamId).select('captainId')
-    captainId = team?.captainId
-  }
-  const captain = captainId ? await User.findById(captainId).select('academicDivision') : null
-  const division = captain?.academicDivision || 'A'
-  return { C: 0, B: 1, A: 2 }[division] ?? 2
-}
-
 async function settleEvent(event, clock) {
   return runTransaction(async (session) => {
-    if (!isOpen(event, clock)) return
-    let occupied = await Registration.countDocuments({ eventId: event._id, status: 'Confirmed' }).session(session)
-    await Event.updateOne({ _id: event._id }, { $set: { registeredCount: occupied } }, { session })
-    let vacancies = event.capacity - occupied
+    // Always re-read inside the transaction. The caller may have fetched an
+    // event immediately before a concurrent move, capacity edit or cancel.
+    const currentEvent = await Event.findById(event._id).session(session)
+    if (!currentEvent || !currentEvent.published || currentEvent.cancelledAt || !isOpen(currentEvent, clock)) return
+
+    let occupied = await Registration.countDocuments({ eventId: currentEvent._id, status: 'Confirmed' }).session(session)
+    await Event.updateOne({ _id: currentEvent._id }, { $set: { registeredCount: occupied } }, { session })
+    let vacancies = currentEvent.capacity - occupied
     if (vacancies <= 0) return
-    const waiting = await Registration.find({ eventId: event._id, status: 'Waiting' }).session(session)
-    const ranked = []
-    for (const entry of waiting) ranked.push({ entry, division: ({ C: 0, B: 1, A: 2 }[entry.divisionAtSubmission || 'A']) })
+    const waiting = await Registration.find({ eventId: currentEvent._id, status: 'Waiting' }).session(session)
+    const ranked = waiting.map((entry) => ({ entry, division: ({ C: 0, B: 1, A: 2 }[entry.divisionAtSubmission || 'A']) }))
     for (const { entry } of rankClaims(ranked)) {
       if (vacancies <= 0) break
-      if (!await claimEligible(entry)) continue
+      if (!await claimEligible(entry, currentEvent, session)) continue
       const claimed = await Registration.findOneAndUpdate(
         { _id: entry._id, status: 'Waiting' },
         { $set: { status: 'Claiming' } },
@@ -96,7 +77,7 @@ async function settleEvent(event, clock) {
       )
       if (!claimed) continue
       const capacityClaim = await Event.findOneAndUpdate(
-        { _id: event._id, $expr: { $lt: ['$registeredCount', '$capacity'] } },
+        { _id: currentEvent._id, published: true, cancelledAt: null, $expr: { $lt: ['$registeredCount', '$capacity'] } },
         { $inc: { registeredCount: 1 } },
         { new: true, session },
       )
@@ -106,45 +87,84 @@ async function settleEvent(event, clock) {
       }
       claimed.status = 'Confirmed'
       claimed.confirmedAt = new Date(clock)
+      claimed.invoice = invoiceFor(currentEvent, clock)
+      claimed.paymentStatus = claimed.invoice.charge > 0 ? 'Unpaid' : 'NotRequired'
       await claimed.save({ session })
+      const reservedMembers = []
+      let allowanceBlocked = false
       for (const memberId of await claimRoster(entry)) {
-        await ParticipantAllowance.updateOne(
-          { userId: memberId },
+        const reservation = await ParticipantAllowance.findOneAndUpdate(
+          { userId: memberId, confirmedCount: { $lt: 5 } },
           { $inc: { confirmedCount: 1 } },
-          { session },
+          { new: true, session },
         )
+        if (!reservation) { allowanceBlocked = true; break }
+        reservedMembers.push(memberId)
       }
+      if (allowanceBlocked) {
+        for (const memberId of reservedMembers) {
+          await ParticipantAllowance.updateOne({ userId: memberId, confirmedCount: { $gt: 0 } }, { $inc: { confirmedCount: -1 } }, { session })
+        }
+        await Event.updateOne({ _id: currentEvent._id, registeredCount: { $gt: 0 } }, { $inc: { registeredCount: -1 } }, { session })
+        claimed.status = 'Waiting'
+        claimed.confirmedAt = undefined
+        claimed.invoice = undefined
+        claimed.paymentStatus = 'NotRequired'
+        await claimed.save({ session })
+        continue
+      }
+      // Only record a promotion after every member's allowance reservation
+      // succeeded. A concurrent allowance change can otherwise roll the claim
+      // back to Waiting while leaving a false Confirmed audit entry behind.
+      await AuditLog.create([{
+        eventId: currentEvent._id,
+        entryId: claimed._id,
+        actorRole: 'System',
+        actorName: 'System',
+        action: 'WaitingListPromotion',
+        festivalTime: new Date(clock),
+        before: { status: 'Waiting' },
+        after: { status: 'Confirmed', confirmedAt: clock, invoice: claimed.invoice },
+      }], { session })
       for (const memberId of await claimRoster(entry)) {
         await Notification.create([{
           recipientId: memberId,
-          eventId: event._id,
+          eventId: currentEvent._id,
           entryId: entry._id,
           action: 'Promotion',
-          message: `${event.code}: entry promoted to confirmed`,
-          dedupeKey: `${memberId}:${event._id}:${entry._id}:Promotion`,
+          message: `${currentEvent.code}: entry promoted to confirmed`,
+          dedupeKey: `${memberId}:${currentEvent._id}:${entry._id}:Promotion`,
         }], { session })
       }
       vacancies -= 1
     }
-    occupied = await Registration.countDocuments({ eventId: event._id, status: 'Confirmed' }).session(session)
-    await Event.updateOne({ _id: event._id }, { $set: { registeredCount: occupied } }, { session })
+    occupied = await Registration.countDocuments({ eventId: currentEvent._id, status: 'Confirmed' }).session(session)
+    await Event.updateOne({ _id: currentEvent._id }, { $set: { registeredCount: occupied } }, { session })
   })
 }
 
 async function settleOpenEvents(clock) {
-  const events = await Event.find({ published: true })
+  // Only an event with a waiting claim can need automatic promotion. Avoid
+  // starting a transaction for every open event on every HTTP request.
+  const queuedEventIds = await Registration.distinct('eventId', { status: 'Waiting' })
+  if (!queuedEventIds.length) return
+  const events = await Event.find({
+    _id: { $in: queuedEventIds },
+    published: true,
+    cancelledAt: null,
+  })
   const open = events.filter((event) => isOpen(event, clock))
-  open.sort((a, b) =>
-    a.capacity - b.capacity ||
-    (a.code < b.code ? -1 : a.code > b.code ? 1 : 0))
-  for (const event of open) await settleEvent(event, clock)
+  for (const event of sortOpenEvents(open)) await settleEvent(event, clock)
 }
 
 async function processClockClosings(clock, previousClock) {
   const festival = await Festival.findById('festival')
+  if (!festival) return
+  const processedIds = (festival.processedClosingEventIds || []).map((id) => id.toString())
   const lower = previousClock ? new Date(previousClock).getTime() : null
   const upper = new Date(clock).getTime()
   const closingEvents = await Event.find({
+    _id: { $nin: processedIds },
     closing: { $lte: new Date(upper), ...(lower === null ? {} : { $gt: new Date(lower) }) },
   }).sort({ closing: 1, code: 1 })
   for (const event of closingEvents) {
@@ -157,6 +177,7 @@ async function processClockClosings(clock, previousClock) {
         entry.status = 'Expired'
         entry.activeKey = undefined
         await entry.save({ session })
+        await AuditLog.create([{ eventId:event._id, entryId:entry._id, actorRole:'System', actorName:'System', action:'WaitingListExpired', festivalTime:new Date(clock), before:{status:'Waiting'}, after:{status:'Expired'} }], { session })
         for (const memberId of await claimRoster(entry)) {
           await Notification.create([{
             recipientId: memberId,

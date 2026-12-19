@@ -2,6 +2,22 @@ const bcrypt = require('bcryptjs')
 const mongoose = require('mongoose')
 const Festival = require('./Festival')
 const User = require('./User')
+const Event = require('./Event')
+const Registration = require('./Registration')
+const Venue = require('./Venue')
+const Payment = require('./Payment')
+const Attendance = require('./Attendance')
+const Evaluation = require('./Evaluation')
+const Appeal = require('./Appeal')
+const AuditLog = require('./AuditLog')
+const EntryMember = require('./EntryMember')
+const TeamMembership = require('./TeamMembership')
+const Invitation = require('./Invitation')
+const Notification = require('./Notification')
+const ParticipantAllowance = require('./ParticipantAllowance')
+const Team = require('./Team')
+const WaitSequence = require('./WaitSequence')
+const RevokedToken = require('./RevokedToken')
 
 function normalizeEmail(email) {
   return String(email || '').trim().toLowerCase()
@@ -24,6 +40,7 @@ async function initializeStore() {
   }
 
   await mongoose.connect(process.env.MONGODB_URI)
+  await Promise.all([Festival, User, Event, Registration, Venue, Payment, Attendance, Evaluation, Appeal, AuditLog, EntryMember, TeamMembership, Invitation, Notification, ParticipantAllowance, Team, WaitSequence, RevokedToken].map((model) => model.init()))
 
   await Festival.findByIdAndUpdate(
     'festival',

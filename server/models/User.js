@@ -20,6 +20,7 @@ const userSchema = new mongoose.Schema(
     },
     university: String,
     academicDivision: { type: String, enum: ['A', 'B', 'C'] },
+    scheduleVersion: { type: Number, default: 0 },
   },
   { timestamps: true },
 )

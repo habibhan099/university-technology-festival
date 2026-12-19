@@ -13,6 +13,8 @@ const WaitSequence = require('../models/WaitSequence')
 const { createNotice } = require('../utils/notices')
 const { rankClaims } = require('../services/registrationSettlement')
 const { runTransaction } = require('../utils/transactions')
+const { invoiceFor } = require('../utils/invoice')
+const { memberScheduleConflict } = require('../utils/memberScheduleConflict')
 const {
   notify,
   confirmedCount,
@@ -25,18 +27,19 @@ const {
 async function participantEntries(req, res) {
   const entries = await Registration.find({
     $or: [{ participantId: req.user._id }, { roster: req.user._id }],
-  }).populate('eventId').populate('teamId').populate('roster', 'name email academicDivision').sort({ submittedAt: -1 })
+  }).populate({ path: 'eventId', populate: { path: 'venueId', select: 'code name' } }).populate('teamId').populate('roster', 'name email academicDivision').sort({ submittedAt: -1 })
   const confirmed = await Registration.countDocuments({
-    roster: req.user._id,
+    $or: [{ roster: req.user._id }, { participantId: req.user._id }],
     status: 'Confirmed',
   })
   const history = await Promise.all(entries.map(async (entry) => {
     const event = await Event.findById(entry.eventId?._id || entry.eventId).select('code').lean()
     const captainId = entry.captainAtSubmissionSnapshot?.userId || entry.captainAtSubmission || entry.originalCaptainId
     const captain = captainId ? await User.findById(captainId).select('name').lean() : null
+    const rosterIds = entry.roster?.length ? entry.roster : (entry.participantId ? [entry.participantId] : [])
     const roster = entry.rosterAtSubmission?.length
       ? entry.rosterAtSubmission
-      : await Promise.all((entry.roster || []).map(async (userId) => {
+      : await Promise.all(rosterIds.map(async (userId) => {
           const user = await User.findById(userId).select('name').lean()
           return { userId, name: user?.name || '' }
         }))
@@ -53,7 +56,10 @@ async function participantEntries(req, res) {
       status: entry.status,
     }
   }))
-  return res.json({ entries, history, confirmedCount: confirmed, remainingAllowance: Math.max(0, 5 - confirmed) })
+  const confirmedSessions = entries.filter(e => e.status === 'Confirmed' && e.eventId?.venueId).sort((a,b) => (a.eventId.festivalDay||99)-(b.eventId.festivalDay||99) || String(a.eventId.sessionStart||'').localeCompare(String(b.eventId.sessionStart||'')))
+  const unscheduledEntries = entries.filter(e => e.status === 'Confirmed' && !e.eventId?.venueId)
+  const waitingEntries = entries.filter(e => ['Waiting','Claiming'].includes(e.status))
+  return res.json({ entries, history, confirmedSessions, waitingEntries, unscheduledEntries, confirmedCount: confirmed, remainingAllowance: Math.max(0, 5 - confirmed) })
 }
 
 async function registerWorkshop(req, res) {
@@ -66,15 +72,15 @@ async function registerWorkshop(req, res) {
         throw error
       }
       const festival = await Festival.findById('festival').session(session)
-      if (!isOpen(event, festival.clock)) {
+      if (!event.published || event.cancelledAt || !isOpen(event, festival.clock)) {
         const error = new Error('Registration is not open.')
         error.statusCode = 400
         throw error
       }
       const active = await Registration.exists({
         eventId: event._id,
-        participantId: req.user._id,
-        status: { $in: ['Confirmed', 'Waiting'] },
+        $or: [{ participantId: req.user._id }, { roster: req.user._id }],
+        status: { $in: ['Confirmed', 'Waiting', 'Claiming'] },
       }).session(session)
       if (active) {
         const error = new Error('An active entry already exists.')
@@ -87,7 +93,7 @@ async function registerWorkshop(req, res) {
 
       let allowance = await ParticipantAllowance.findOne({ userId: req.user._id }).session(session)
       if (!allowance) {
-        const derived = await Registration.countDocuments({ status: 'Confirmed', roster: req.user._id }).session(session)
+        const derived = await Registration.countDocuments({ status: 'Confirmed', $or: [{ roster: req.user._id }, { participantId: req.user._id }] }).session(session)
         allowance = await ParticipantAllowance.findOneAndUpdate(
           { userId: req.user._id },
           { $setOnInsert: { confirmedCount: derived } },
@@ -96,14 +102,14 @@ async function registerWorkshop(req, res) {
       }
 
       const full = occupied >= event.capacity
-      if (!full && allowance.confirmedCount >= 5) {
-        const error = new Error('Participant allowance is exhausted.')
-        error.statusCode = 409
-        throw error
-      }
-
+      const scheduleConflict = await memberScheduleConflict(event, [req.user._id], session)
       let status = 'Waiting'
-      if (!full) {
+      if (!full && !scheduleConflict) {
+        if (allowance.confirmedCount >= 5) {
+          const error = new Error('Participant allowance is exhausted.')
+          error.statusCode = 409
+          throw error
+        }
         const seat = await Event.findOneAndUpdate(
           { _id: event._id, $expr: { $lt: ['$registeredCount', '$capacity'] } },
           { $inc: { registeredCount: 1 } },
@@ -136,21 +142,21 @@ async function registerWorkshop(req, res) {
         captainAtSubmission: req.user._id,
         activeKey: `event:${event._id}:participant:${req.user._id}`,
         confirmedAt: status === 'Confirmed' ? new Date(festival.clock) : undefined,
-        paymentStatus: 'NotRequired',
+        paymentStatus: status === 'Confirmed' && event.fee > 0 ? 'Unpaid' : 'NotRequired',
+        invoice: status === 'Confirmed' ? invoiceFor(event, festival.clock) : undefined,
       }], { session })
       const entrantName = req.user.name || 'Participant'
       created.rosterAtSubmission = [{ userId: req.user._id, name: entrantName }]
       created.captainAtSubmissionSnapshot = { userId: req.user._id, name: entrantName }
       await created.save({ session })
-      if (status === 'Waiting') {
-        const counter = await WaitSequence.findOneAndUpdate(
-          { _id: 'global' },
-          { $inc: { value: 1 } },
-          { upsert: true, new: true, session },
-        )
-        created.waitSeq = counter.value
-        await created.save({ session })
-      }
+      const sequence = await WaitSequence.findOneAndUpdate(
+        { _id: 'global' },
+        { $inc: { value: 1 } },
+        { upsert: true, new: true, session },
+      )
+      created.submissionSeq = sequence.value
+      if (status === 'Waiting') created.waitSeq = sequence.value
+      await created.save({ session })
       await EntryMember.create([{
         entry: created._id,
         event: event._id,
@@ -179,11 +185,14 @@ async function createTeam(req, res) {
       const event = await Event.findOne({ code: req.params.code }).session(session)
       if (!event || event.format !== 'Competition') throw Object.assign(new Error('Competition was not found.'), { statusCode: 404 })
       const festival = await Festival.findById('festival').session(session)
-      if (!isOpen(event, festival.clock)) throw Object.assign(new Error('Registration is not open.'), { statusCode: 400 })
+      if (!event.published || event.cancelledAt || !isOpen(event, festival.clock)) throw Object.assign(new Error('Registration is not open.'), { statusCode: 400 })
       const name = String(req.body.name || '').trim()
       if (!name) throw Object.assign(new Error('Team name is required.'), { statusCode: 400 })
       if (await TeamMembership.exists({ competition: event._id, member: req.user._id, active: true }).session(session)) {
         throw Object.assign(new Error('Participant already belongs to a team for this competition.'), { statusCode: 409 })
+      }
+      if (await Registration.exists({ eventId: event._id, status: { $in: ['Confirmed', 'Waiting', 'Claiming'] }, $or: [{ participantId: req.user._id }, { roster: req.user._id }] }).session(session)) {
+        throw Object.assign(new Error('Participant already has an active entry for this competition.'), { statusCode: 409 })
       }
       if (await EntryMember.exists({ event: event._id, user: req.user._id, active: true }).session(session)) {
         throw Object.assign(new Error('Participant has an active entry for this competition.'), { statusCode: 409 })
@@ -240,6 +249,9 @@ async function inviteMember(req, res) {
       if (await TeamMembership.exists({ competition: event._id, member: recipient._id, active: true }).session(session)) {
         throw Object.assign(new Error('Participant already belongs to a team for this competition.'), { statusCode: 409 })
       }
+      if (await Registration.exists({ eventId: event._id, status: { $in: ['Confirmed', 'Waiting', 'Claiming'] }, $or: [{ participantId: recipient._id }, { roster: recipient._id }] }).session(session)) {
+        throw Object.assign(new Error('Participant already has an active entry for this competition.'), { statusCode: 409 })
+      }
       const [created] = await Invitation.create([{ eventId: event._id, teamId: team._id, senderId: req.user._id, recipientId: recipient._id, status: 'Pending' }], { session })
       await Notification.create([{
         recipientId: recipient._id,
@@ -268,13 +280,13 @@ async function respondInvitation(req, res) {
       if (found.status !== 'Pending') throw Object.assign(new Error('Invitation is no longer pending.'), { statusCode: 409 })
       const event = await Event.findById(found.eventId).session(session)
       const festival = await Festival.findById('festival').session(session)
-      if (!isOpen(event, festival.clock)) throw Object.assign(new Error('Registration is closed.'), { statusCode: 400 })
+      if (!event.published || event.cancelledAt || !isOpen(event, festival.clock)) throw Object.assign(new Error('Registration is closed.'), { statusCode: 400 })
       const decision = req.body.accept === true ? 'Accepted' : 'Declined'
       const team = await Team.findById(found.teamId).session(session)
       if (decision === 'Accepted') {
         if (team.memberIds.length >= 5) throw Object.assign(new Error('Team is full.'), { statusCode: 409 })
-        if (await Team.exists({ eventId: event._id, memberIds: req.user._id }).session(session)) throw Object.assign(new Error('Participant belongs to another team.'), { statusCode: 409 })
-        if (await Registration.exists({ eventId: event._id, roster: req.user._id, status: { $in: ['Confirmed', 'Waiting'] } }).session(session)) throw Object.assign(new Error('Participant has an active entry for this competition.'), { statusCode: 409 })
+        if (await TeamMembership.exists({ competition: event._id, member: req.user._id, active: true }).session(session)) throw Object.assign(new Error('Participant belongs to another team.'), { statusCode: 409 })
+        if (await Registration.exists({ eventId: event._id, status: { $in: ['Confirmed', 'Waiting', 'Claiming'] }, $or: [{ roster: req.user._id }, { participantId: req.user._id }] }).session(session)) throw Object.assign(new Error('Participant has an active entry for this competition.'), { statusCode: 409 })
         team.memberIds.push(req.user._id)
         await team.save({ session })
         await TeamMembership.create([{ team: team._id, competition: event._id, member: req.user._id, active: true }], { session })
@@ -296,6 +308,7 @@ async function respondInvitation(req, res) {
     return res.json({ invitation })
   } catch (error) {
     if (error.statusCode) return res.status(error.statusCode).json({ message: error.message })
+    if (error.code === 11000) return res.status(409).json({ message: 'Participant or invitation state changed concurrently. Refresh and try again.' })
     throw error
   }
 }
@@ -339,11 +352,11 @@ async function submitTeam(req, res) {
       if (String(team.captainId) !== String(req.user._id)) throw Object.assign(new Error('Only the captain can submit the team.'), { statusCode: 403 })
       const event = await Event.findById(team.eventId).session(session)
       const festival = await Festival.findById('festival').session(session)
-      if (!isOpen(event, festival.clock)) throw Object.assign(new Error('Registration is not open.'), { statusCode: 400 })
+      if (!event.published || event.cancelledAt || !isOpen(event, festival.clock)) throw Object.assign(new Error('Registration is not open.'), { statusCode: 400 })
       if (team.memberIds.length < 3 || team.memberIds.length > 5) throw Object.assign(new Error('Teams must contain 3 to 5 accepted members.'), { statusCode: 400 })
       if (await Registration.exists({ teamId: team._id, status: { $in: ['Confirmed', 'Waiting'] } }).session(session)) throw Object.assign(new Error('Team entry already exists.'), { statusCode: 409 })
       for (const memberId of team.memberIds) {
-        const activeOverlap = await Registration.exists({ eventId: event._id, roster: memberId, status: { $in: ['Confirmed', 'Waiting'] }, teamId: { $ne: team._id } }).session(session)
+        const activeOverlap = await Registration.exists({ eventId: event._id, status: { $in: ['Confirmed', 'Waiting', 'Claiming'] }, teamId: { $ne: team._id }, $or: [{ roster: memberId }, { participantId: memberId }] }).session(session)
         if (activeOverlap) throw Object.assign(new Error('One or more team members have another active entry for this event.'), { statusCode: 409 })
         if (await EntryMember.exists({ event: event._id, user: memberId, active: true }).session(session)) {
           throw Object.assign(new Error('One or more team members already have an active entry for this event.'), { statusCode: 409 })
@@ -355,7 +368,7 @@ async function submitTeam(req, res) {
       for (const memberId of team.memberIds) {
         let allowance = await ParticipantAllowance.findOne({ userId: memberId }).session(session)
         if (!allowance) {
-          const derived = await Registration.countDocuments({ status: 'Confirmed', roster: memberId }).session(session)
+          const derived = await Registration.countDocuments({ status: 'Confirmed', $or: [{ roster: memberId }, { participantId: memberId }] }).session(session)
           allowance = await ParticipantAllowance.findOneAndUpdate(
             { userId: memberId },
             { $setOnInsert: { confirmedCount: derived } },
@@ -364,11 +377,9 @@ async function submitTeam(req, res) {
         }
         if (allowance.confirmedCount >= 5) blocked.push(memberId)
       }
-      if (occupied < event.capacity && blocked.length) {
-        throw Object.assign(new Error('One or more team members have exhausted their allowance.'), { statusCode: 409 })
-      }
+      const scheduleConflict = await memberScheduleConflict(event, team.memberIds, session)
       let status = 'Waiting'
-      if (occupied < event.capacity) {
+      if (occupied < event.capacity && !blocked.length && !scheduleConflict) {
         const seat = await Event.findOneAndUpdate(
           { _id: event._id, $expr: { $lt: ['$registeredCount', '$capacity'] } },
           { $inc: { registeredCount: 1 } },
@@ -399,22 +410,22 @@ async function submitTeam(req, res) {
         captainAtSubmission: team.captainId,
         activeKey: `event:${event._id}:team:${team._id}`,
         confirmedAt: status === 'Confirmed' ? new Date(festival.clock) : undefined,
-        paymentStatus: 'NotRequired',
+        paymentStatus: status === 'Confirmed' && event.fee > 0 ? 'Unpaid' : 'NotRequired',
+        invoice: status === 'Confirmed' ? invoiceFor(event, festival.clock) : undefined,
       }], { session })
       const rosterUsers = await User.find({ _id: { $in: team.memberIds } }).select('_id name').session(session)
       const captain = await User.findById(team.captainId).select('name').session(session)
       entry.rosterAtSubmission = rosterUsers.map((user) => ({ userId: user._id, name: user.name }))
       entry.captainAtSubmissionSnapshot = { userId: team.captainId, name: captain?.name || '' }
       await entry.save({ session })
-      if (status === 'Waiting') {
-        const counter = await WaitSequence.findOneAndUpdate(
-          { _id: 'global' },
-          { $inc: { value: 1 } },
-          { upsert: true, new: true, session },
-        )
-        entry.waitSeq = counter.value
-        await entry.save({ session })
-      }
+      const sequence = await WaitSequence.findOneAndUpdate(
+        { _id: 'global' },
+        { $inc: { value: 1 } },
+        { upsert: true, new: true, session },
+      )
+      entry.submissionSeq = sequence.value
+      if (status === 'Waiting') entry.waitSeq = sequence.value
+      await entry.save({ session })
       await EntryMember.create(team.memberIds.map((user) => ({
         entry: entry._id,
         event: event._id,
@@ -638,7 +649,8 @@ async function ownerEventRegistrations(req, res) {
   const blocked = []
   for (const entry of rankedWaiting) {
     const blockingMembers = []
-    for (const memberId of entry.roster || []) {
+    const memberIds = entry.roster?.length ? entry.roster : (entry.participantId ? [entry.participantId] : [])
+    for (const memberId of memberIds) {
       const allowance = await ParticipantAllowance.findOne({ userId: memberId })
       if ((allowance?.confirmedCount || 0) >= 5 || (!allowance && await confirmedCount(memberId) >= 5)) {
         blockingMembers.push(memberId)

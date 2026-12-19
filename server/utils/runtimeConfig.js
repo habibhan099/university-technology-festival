@@ -12,17 +12,25 @@ function getRuntimeConfig(env = process.env) {
     return { corsOrigin: true }
   }
 
-  if (!env.FRONTEND_URL) {
+  const frontendUrlValue =
+    env.FRONTEND_URL ||
+    (env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : env.VERCEL_URL
+        ? `https://${env.VERCEL_URL}`
+        : '')
+
+  if (!frontendUrlValue) {
     throw new Error('FRONTEND_URL must be configured in production.')
   }
 
   let frontendUrl
   try {
-    frontendUrl = new URL(env.FRONTEND_URL)
+    frontendUrl = new URL(frontendUrlValue)
   } catch {
     throw new Error('FRONTEND_URL must be a valid absolute URL.')
   }
-  if (frontendUrl.protocol !== 'https:' && env.FRONTEND_URL !== 'http://localhost:5173') {
+  if (frontendUrl.protocol !== 'https:' && frontendUrlValue !== 'http://localhost:5173') {
     throw new Error('FRONTEND_URL must use HTTPS in production.')
   }
   const frontendOrigin = frontendUrl.origin
