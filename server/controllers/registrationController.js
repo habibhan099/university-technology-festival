@@ -305,6 +305,9 @@ async function revokeInvitation(req, res) {
       const found = await Invitation.findById(req.params.invitationId).session(session)
       if (!found) throw Object.assign(new Error('Invitation was not found.'), { statusCode: 404 })
       const team = await Team.findById(found.teamId).session(session)
+      const event = await Event.findById(found.eventId).session(session)
+      const festival = await Festival.findById('festival').session(session)
+      if (!isOpen(event, festival.clock)) throw Object.assign(new Error('Registration is closed.'), { statusCode: 400 })
       if (String(team.captainId) !== String(req.user._id)) throw Object.assign(new Error('Only the captain can revoke invitations.'), { statusCode: 403 })
       if (found.status !== 'Pending') throw Object.assign(new Error('Invitation is no longer pending.'), { statusCode: 409 })
       found.status = 'Revoked'

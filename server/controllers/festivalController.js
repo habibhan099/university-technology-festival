@@ -1,6 +1,9 @@
 const Event = require('../models/Event')
+const Festival = require('../models/Festival')
 const { getFestival } = require('../models/store')
 const { parsePakistanDate, parsePakistanDateTime, addDays, getFestivalEnd } = require('../utils/date')
+const { processClockClosings, settleOpenEvents } = require('../services/registrationSettlement')
+const { runTransaction } = require('../utils/transactions')
 
 function publicFestival(festival) {
   const first = parsePakistanDate(festival.firstDate)
@@ -76,8 +79,15 @@ async function advanceClock(req, res) {
     return res.status(400).json({ message: 'The clock change would invalidate an existing event.' })
   }
 
+  const previousClock = new Date(festival.clock)
+  await runTransaction(async (session) => {
+    const current = await getFestival()
+    if (clock.getTime() <= new Date(current.clock).getTime()) return
+    await Festival.updateOne({ _id: 'festival' }, { $set: { clock } }, { session })
+  })
   festival.clock = clock
-  await festival.save()
+  await processClockClosings(clock, previousClock)
+  await settleOpenEvents(clock)
   return res.json(publicFestival(festival))
 }
 

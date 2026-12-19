@@ -18,6 +18,8 @@ const WaitSequence = require('../models/WaitSequence')
 const User = require('../models/User')
 const RevokedToken = require('../models/RevokedToken')
 const { signIn: authSignIn, logout: authLogout } = require('../controllers/authController')
+const { advanceClock } = require('../controllers/festivalController')
+const { authorize } = require('../middleware/auth')
 const { settleOpenEvents } = require('../services/registrationSettlement')
 const {
   registerWorkshop,
@@ -864,4 +866,85 @@ test('mark-read and unread count persist across sign-out/sign-in', { timeout: 18
   const afterSignIn = await response()
   await notifications({ user }, afterSignIn)
   assert.equal(afterSignIn.body.unreadCount, 0)
+})
+
+test('clock advance processes three closings and re-run is idempotent', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Invitation.init(), Team.init(), Notification.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-02', clock: new Date('2025-12-31T18:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const entrantId = new mongoose.Types.ObjectId()
+  for (let i = 1; i <= 3; i += 1) {
+    const closing = new Date(`2025-12-31T${19 + i}:00:00Z`)
+    const event = await Event.create({
+      code: `CLOCK${i}`, title: `Clock ${i}`, description: 'Test', format: 'Workshop',
+      capacity: 2, fee: 0, opening: new Date('2025-12-31T18:00:00Z'),
+      closing, published: true, ownerId,
+    })
+    await Registration.create({
+      eventId: event._id, participantId: entrantId, roster: [entrantId], type: 'Individual',
+      status: 'Waiting', submittedAt: new Date(), waitSeq: i, divisionAtSubmission: 'C', paymentStatus: 'NotRequired',
+    })
+  }
+  const res = await response()
+  await advanceClock({ body: { clock: '2026-01-01T04:00' }, user: { role: 'Admin' } }, res)
+  assert.equal(res.statusCode, 200, res.body?.message)
+  assert.equal(await Registration.countDocuments({ status: 'Expired' }), 3)
+  const festival = await Festival.findById('festival')
+  const processedCount = festival.processedClosingEventIds.length
+  const rerun = await response()
+  await advanceClock({ body: { clock: '2026-01-01T04:00' }, user: { role: 'Admin' } }, rerun)
+  assert.equal(rerun.statusCode, 400)
+  assert.equal((await Festival.findById('festival')).processedClosingEventIds.length, processedCount)
+})
+
+test('non-admin clock advance is forbidden', () => {
+  let statusCode = 200
+  const res = {
+    status(code) { statusCode = code; return this },
+    json() { return this },
+  }
+  authorize('Admin')({ user: { role: 'Organizer' } }, res, () => { statusCode = 204 })
+  assert.equal(statusCode, 403)
+})
+
+test('registration and withdrawal actions are rejected after closing', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Notification.init(), ParticipantAllowance.init(), EntryMember.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-02', clock: new Date('2026-01-01T19:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const participantId = new mongoose.Types.ObjectId()
+  const event = await Event.create({
+    code: 'AFTER', title: 'After', description: 'Test', format: 'Workshop',
+    capacity: 2, fee: 0, opening: new Date('2025-12-31T18:00:00Z'),
+    closing: new Date('2025-12-31T20:00:00Z'), published: true, ownerId,
+  })
+  const entry = await Registration.create({
+    eventId: event._id, participantId, roster: [participantId], type: 'Individual',
+    status: 'Waiting', submittedAt: new Date(), paymentStatus: 'NotRequired',
+  })
+  const beforeRegistrations = await Registration.countDocuments({})
+  const registerRes = await response()
+  await registerWorkshop({ params: { code: event.code }, user: { _id: new mongoose.Types.ObjectId() } }, registerRes)
+  assert.equal(registerRes.statusCode, 400)
+  const withdrawRes = await response()
+  await withdrawEntry({ params: { entryId: entry._id }, user: { _id: participantId }, body: {} }, withdrawRes)
+  assert.equal(withdrawRes.statusCode, 400)
+  assert.equal(await Registration.countDocuments({}), beforeRegistrations)
 })
