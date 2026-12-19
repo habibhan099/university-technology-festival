@@ -14,6 +14,7 @@ const ParticipantAllowance = require('../models/ParticipantAllowance')
 const EntryMember = require('../models/EntryMember')
 const TeamMembership = require('../models/TeamMembership')
 const WaitSequence = require('../models/WaitSequence')
+const User = require('../models/User')
 const { settleOpenEvents } = require('../services/registrationSettlement')
 const {
   registerWorkshop,
@@ -21,6 +22,7 @@ const {
   withdrawEntry,
   respondInvitation,
   revokeInvitation,
+  inviteMember,
   createTeam,
   leaveTeam,
   transferCaptain,
@@ -565,4 +567,82 @@ test('blocked claim becomes eligible after another confirmed withdrawal', { time
   await withdrawEntry({ params: { entryId: withdrawEntryRecord._id }, user: { _id: participantId, role: 'Participant' }, body: {} }, res)
   assert.equal(res.statusCode, 200)
   assert.equal((await Registration.findById(blocked._id)).status, 'Confirmed')
+})
+
+test('team lifecycle invitation authorization and duplicate rules', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Team.init(), TeamMembership.init(), Invitation.init(), Notification.init(), User.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const captainId = new mongoose.Types.ObjectId()
+  const recipientId = new mongoose.Types.ObjectId()
+  const strangerId = new mongoose.Types.ObjectId()
+  await User.create([
+    { _id: captainId, name: 'Captain', email: 'captain@example.com', passwordHash: 'x', role: 'Participant', academicDivision: 'C' },
+    { _id: recipientId, name: 'Recipient', email: 'recipient@example.com', passwordHash: 'x', role: 'Participant', academicDivision: 'B' },
+  ])
+  const event = await Event.create({
+    code: 'TEAM6', title: 'Team Lifecycle', description: 'Test', format: 'Competition',
+    capacity: 5, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), published: true, ownerId,
+  })
+  const teamCreateRes = await response()
+  await createTeam({ params: { code: event.code }, user: { _id: captainId }, body: { name: 'Lifecycle Team' } }, teamCreateRes)
+  assert.equal(teamCreateRes.statusCode, 201)
+  const teamId = teamCreateRes.body.team._id
+  const inviteOne = await response()
+  await inviteMember({ params: { teamId }, user: { _id: captainId }, body: { email: 'recipient@example.com' } }, inviteOne)
+  assert.equal(inviteOne.statusCode, 201)
+  const inviteDuplicate = await response()
+  await inviteMember({ params: { teamId }, user: { _id: captainId }, body: { email: 'recipient@example.com' } }, inviteDuplicate)
+  assert.equal(inviteDuplicate.statusCode, 409)
+  const inviteUnauthorized = await response()
+  await inviteMember({ params: { teamId }, user: { _id: strangerId }, body: { email: 'recipient@example.com' } }, inviteUnauthorized)
+  assert.equal(inviteUnauthorized.statusCode, 403)
+
+  const pending = await Invitation.findOne({ teamId, recipientId })
+  const nonRecipient = await response()
+  await respondInvitation({ params: { invitationId: pending._id }, user: { _id: strangerId }, body: { accept: true } }, nonRecipient)
+  assert.equal(nonRecipient.statusCode, 403)
+  assert.equal((await Invitation.findById(pending._id)).status, 'Pending')
+})
+
+test('captain cannot leave without transfer and leave is blocked when locked', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Team.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const captainId = new mongoose.Types.ObjectId()
+  const memberId = new mongoose.Types.ObjectId()
+  const event = await Event.create({
+    code: 'LOCK', title: 'Lock', description: 'Test', format: 'Competition',
+    capacity: 5, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), published: true, ownerId,
+  })
+  const team = await Team.create({ name: 'Locked Team', eventId: event._id, captainId, memberIds: [captainId, memberId], status: 'Open' })
+  const captainLeave = await response()
+  await leaveTeam({ params: { teamId: team._id }, user: { _id: captainId } }, captainLeave)
+  assert.equal(captainLeave.statusCode, 400)
+  assert.deepEqual((await Team.findById(team._id)).memberIds.map(String), [String(captainId), String(memberId)])
+
+  await Team.updateOne({ _id: team._id }, { $set: { status: 'Locked' } })
+  const memberLeave = await response()
+  await leaveTeam({ params: { teamId: team._id }, user: { _id: memberId } }, memberLeave)
+  assert.equal(memberLeave.statusCode, 400)
 })

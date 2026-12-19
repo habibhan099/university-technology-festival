@@ -162,6 +162,28 @@ async function createTeam(req, res) {
       }
       const [created] = await Team.create([{ name, eventId: event._id, captainId: req.user._id, memberIds: [req.user._id] }], { session })
       await TeamMembership.create([{ team: created._id, competition: event._id, member: req.user._id, active: true }], { session })
+      const now = new Date(festival.clock)
+      const otherPending = await Invitation.find({
+        eventId: event._id,
+        recipientId: req.user._id,
+        teamId: { $ne: created._id },
+        status: 'Pending',
+      }).session(session)
+      await Invitation.updateMany(
+        { _id: { $in: otherPending.map((invitation) => invitation._id) } },
+        { $set: { status: 'Expired', outcome: 'Expired', respondedAt: now } },
+        { session },
+      )
+      for (const invitation of otherPending) {
+        await Notification.create([{
+          recipientId: req.user._id,
+          eventId: event._id,
+          entryId: null,
+          action: 'Invitation expired',
+          message: `${event.code}: pending invitation expired after team formation`,
+          dedupeKey: `${req.user._id}:${event._id}:${invitation._id}:Expired`,
+        }], { session })
+      }
       return created
     })
     return res.status(201).json({ team })
@@ -173,21 +195,40 @@ async function createTeam(req, res) {
 }
 
 async function inviteMember(req, res) {
-  const team = await Team.findById(req.params.teamId)
-  if (!team) return res.status(404).json({ message: 'Team was not found.' })
-  if (String(team.captainId) !== String(req.user._id)) return res.status(403).json({ message: 'Only the captain can invite members.' })
-  const event = await Event.findById(team.eventId)
-  const festival = await Festival.findById('festival')
-  if (!isOpen(event, festival.clock) || team.status === 'Locked') return res.status(400).json({ message: 'Team membership is locked or registration is closed.' })
-  const recipient = await User.findOne({ email: String(req.body.email || '').trim().toLowerCase(), role: 'Participant' })
-  if (!recipient) return res.status(404).json({ message: 'Registered participant was not found.' })
-  if (team.memberIds.some((id) => String(id) === String(recipient._id))) return res.status(409).json({ message: 'Participant is already a team member.' })
-  if (await Invitation.exists({ eventId: event._id, teamId: team._id, recipientId: recipient._id, status: 'Pending' })) {
-    return res.status(409).json({ message: 'A pending invitation already exists.' })
+  try {
+    const invitation = await runTransaction(async (session) => {
+      const team = await Team.findById(req.params.teamId).session(session)
+      if (!team) throw Object.assign(new Error('Team was not found.'), { statusCode: 404 })
+      if (String(team.captainId) !== String(req.user._id)) throw Object.assign(new Error('Only the captain can invite members.'), { statusCode: 403 })
+      const event = await Event.findById(team.eventId).session(session)
+      const festival = await Festival.findById('festival').session(session)
+      if (!event.published || !isOpen(event, festival.clock) || team.status === 'Locked') throw Object.assign(new Error('Team membership is locked or registration is closed.'), { statusCode: 400 })
+      const recipient = await User.findOne({ email: String(req.body.email || '').trim().toLowerCase(), role: 'Participant' }).session(session)
+      if (!recipient) throw Object.assign(new Error('Registered participant was not found.'), { statusCode: 404 })
+      if (team.memberIds.some((id) => String(id) === String(recipient._id))) throw Object.assign(new Error('Participant is already a team member.'), { statusCode: 409 })
+      if (await Invitation.exists({ eventId: event._id, teamId: team._id, recipientId: recipient._id, status: 'Pending' }).session(session)) {
+        throw Object.assign(new Error('A pending invitation already exists.'), { statusCode: 409 })
+      }
+      if (await TeamMembership.exists({ competition: event._id, member: recipient._id, active: true }).session(session)) {
+        throw Object.assign(new Error('Participant already belongs to a team for this competition.'), { statusCode: 409 })
+      }
+      const [created] = await Invitation.create([{ eventId: event._id, teamId: team._id, senderId: req.user._id, recipientId: recipient._id, status: 'Pending' }], { session })
+      await Notification.create([{
+        recipientId: recipient._id,
+        eventId: event._id,
+        entryId: null,
+        action: 'Invitation',
+        message: `Invitation to ${team.name} for ${event.code}`,
+        dedupeKey: `${recipient._id}:${event._id}:${created._id}:Invitation`,
+      }], { session })
+      return created
+    })
+    return res.status(201).json({ invitation })
+  } catch (error) {
+    if (error.statusCode) return res.status(error.statusCode).json({ message: error.message })
+    if (error.code === 11000) return res.status(409).json({ message: 'A pending invitation already exists.' })
+    throw error
   }
-  const invitation = await Invitation.create({ eventId: event._id, teamId: team._id, senderId: req.user._id, recipientId: recipient._id })
-  await notify(recipient._id, event._id, null, 'Invitation', `Invitation to ${team.name} for ${event.code}`)
-  return res.status(201).json({ invitation })
 }
 
 async function respondInvitation(req, res) {
@@ -212,6 +253,7 @@ async function respondInvitation(req, res) {
         await Invitation.updateMany({ eventId: event._id, recipientId: req.user._id, status: 'Pending', _id: { $ne: found._id } }, { $set: { status: 'Expired' } }, { session })
       }
       found.status = decision
+      found.outcome = decision
       found.respondedAt = new Date()
       await found.save({ session })
       await Notification.create([{
@@ -240,6 +282,7 @@ async function revokeInvitation(req, res) {
       if (String(team.captainId) !== String(req.user._id)) throw Object.assign(new Error('Only the captain can revoke invitations.'), { statusCode: 403 })
       if (found.status !== 'Pending') throw Object.assign(new Error('Invitation is no longer pending.'), { statusCode: 409 })
       found.status = 'Revoked'
+      found.outcome = 'Revoked'
       found.respondedAt = new Date()
       await found.save({ session })
       await Notification.create([{
@@ -442,12 +485,17 @@ async function markNotificationRead(req, res) {
 }
 
 async function myInvitations(req, res) {
-  const invitations = await Invitation.find({ recipientId: req.user._id })
+  const received = await Invitation.find({ recipientId: req.user._id })
     .populate('eventId', 'code title')
     .populate('teamId', 'name')
     .populate('senderId', 'name email')
     .sort({ createdAt: -1 })
-  return res.json({ invitations })
+  const sent = await Invitation.find({ senderId: req.user._id })
+    .populate('eventId', 'code title')
+    .populate('teamId', 'name')
+    .populate('recipientId', 'name email')
+    .sort({ createdAt: -1 })
+  return res.json({ received, sent })
 }
 
 async function myTeams(req, res) {
@@ -564,6 +612,7 @@ module.exports = {
   revokeInvitation,
   submitTeam,
   withdrawEntry,
+  inviteMember,
   notifications,
   markNotificationRead,
   teamDetails,

@@ -7,6 +7,7 @@ const invitationSchema = new mongoose.Schema(
     senderId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     recipientId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     status: { type: String, enum: ['Pending', 'Accepted', 'Declined', 'Revoked', 'Expired'], default: 'Pending' },
+    outcome: { type: String, enum: ['Accepted', 'Declined', 'Revoked', 'Expired'] },
     respondedAt: Date,
   },
   { timestamps: true },
