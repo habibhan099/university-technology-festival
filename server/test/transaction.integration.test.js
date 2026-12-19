@@ -1,0 +1,182 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const mongoose = require('mongoose')
+
+process.env.MONGOMS_VERSION = '8.0.12'
+const { MongoMemoryReplSet } = require('mongodb-memory-server')
+const Event = require('../models/Event')
+const Festival = require('../models/Festival')
+const Registration = require('../models/Registration')
+const Notification = require('../models/Notification')
+const Team = require('../models/Team')
+const Invitation = require('../models/Invitation')
+const {
+  registerWorkshop,
+  submitTeam,
+  withdrawEntry,
+  respondInvitation,
+  revokeInvitation,
+  leaveTeam,
+  transferCaptain,
+} = require('../controllers/registrationController')
+
+let replSet
+
+async function response() {
+  return {
+    statusCode: 200,
+    body: undefined,
+    status(code) {
+      this.statusCode = code
+      return this
+    },
+    json(body) {
+      this.body = body
+      return this
+    },
+  }
+}
+
+test('workshop registration transaction rolls back invalid close and duplicate requests', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  await Promise.all([
+    Registration.init(),
+    Notification.init(),
+  ])
+
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+
+  const ownerId = new mongoose.Types.ObjectId()
+  const participantId = new mongoose.Types.ObjectId()
+  const event = await Event.create({
+    code: 'W1',
+    title: 'Workshop',
+    description: 'Test workshop',
+    format: 'Workshop',
+    capacity: 2,
+    fee: 0,
+    opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'),
+    registeredCount: 0,
+    published: true,
+    ownerId,
+  })
+  await Festival.create({
+    _id: 'festival',
+    title: 'Festival',
+    firstDate: '2026-01-01',
+    clock: new Date('2026-01-01T00:00:00Z'),
+  })
+
+  const res = await response()
+  await registerWorkshop(
+    { params: { code: event.code }, user: { _id: participantId } },
+    res,
+  )
+  assert.equal(res.statusCode, 201)
+  assert.equal(await Registration.countDocuments({ eventId: event._id }), 1)
+  assert.equal(await Notification.countDocuments({ entryId: res.body.entry._id }), 1)
+
+  const duplicateRes = await response()
+  await registerWorkshop(
+    { params: { code: event.code }, user: { _id: participantId } },
+    duplicateRes,
+  )
+  assert.equal(duplicateRes.statusCode, 409)
+  assert.equal(await Registration.countDocuments({ eventId: event._id }), 1)
+  assert.equal(await Notification.countDocuments({ entryId: res.body.entry._id }), 1)
+
+  await Festival.updateOne({ _id: 'festival' }, { $set: { clock: new Date('2027-01-02T00:00:00Z') } })
+  const closedRes = await response()
+  const otherParticipantId = new mongoose.Types.ObjectId()
+  await registerWorkshop(
+    { params: { code: event.code }, user: { _id: otherParticipantId } },
+    closedRes,
+  )
+  assert.equal(closedRes.statusCode, 400)
+  assert.equal(await Registration.countDocuments({ eventId: event._id }), 1)
+  assert.equal(await Notification.countDocuments({ eventId: event._id }), 1)
+})
+
+test('mid-transaction failure rolls back team submission and notices', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Registration.init(), Notification.init(), Team.init()])
+
+  const ownerId = new mongoose.Types.ObjectId()
+  const captainId = new mongoose.Types.ObjectId()
+  const memberIds = [captainId, new mongoose.Types.ObjectId(), new mongoose.Types.ObjectId()]
+  const event = await Event.create({
+    code: 'C1', title: 'Competition', description: 'Test', format: 'Competition',
+    capacity: 5, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), published: true, ownerId,
+  })
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const team = await Team.create({ name: 'Rollback Team', eventId: event._id, captainId, memberIds })
+  const originalCreate = Notification.create
+  Notification.create = async () => { throw new Error('mid-transaction notice failure') }
+  const res = await response()
+  try {
+    await submitTeam({ params: { teamId: team._id }, user: { _id: captainId } }, res)
+  } catch {
+  } finally {
+    Notification.create = originalCreate
+  }
+  assert.equal(await Registration.countDocuments({ teamId: team._id }), 0)
+  assert.equal(await Notification.countDocuments({}), 0)
+  const unchangedTeam = await Team.findById(team._id)
+  assert.equal(unchangedTeam.status, 'Open')
+})
+
+test('rejected wrapped team and invitation actions change nothing', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Registration.init(), Notification.init(), Team.init(), Invitation.init()])
+  const ownerId = new mongoose.Types.ObjectId()
+  const captainId = new mongoose.Types.ObjectId()
+  const strangerId = new mongoose.Types.ObjectId()
+  const recipientId = new mongoose.Types.ObjectId()
+  const event = await Event.create({
+    code: 'C2', title: 'Competition', description: 'Test', format: 'Competition',
+    capacity: 5, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), published: true, ownerId,
+  })
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const team = await Team.create({ name: 'Rejected Team', eventId: event._id, captainId, memberIds: [captainId, recipientId, new mongoose.Types.ObjectId()] })
+  const invitation = await Invitation.create({ eventId: event._id, teamId: team._id, senderId: captainId, recipientId, status: 'Pending' })
+  const beforeRegistrations = await Registration.countDocuments({})
+  const beforeNotifications = await Notification.countDocuments({})
+
+  await submitTeam({ params: { teamId: team._id }, user: { _id: strangerId } }, await response())
+  await revokeInvitation({ params: { invitationId: invitation._id }, user: { _id: strangerId } }, await response())
+  await respondInvitation({ params: { invitationId: invitation._id }, user: { _id: strangerId }, body: { accept: true } }, await response())
+  await leaveTeam({ params: { teamId: team._id }, user: { _id: strangerId } }, await response())
+  await transferCaptain({ params: { teamId: team._id }, user: { _id: strangerId }, body: { memberId: recipientId } }, await response())
+  await withdrawEntry({ params: { entryId: new mongoose.Types.ObjectId() }, user: { _id: strangerId }, body: {} }, await response())
+
+  assert.equal(await Registration.countDocuments({}), beforeRegistrations)
+  assert.equal(await Notification.countDocuments({}), beforeNotifications)
+  assert.equal((await Team.findById(team._id)).status, 'Open')
+  assert.equal((await Invitation.findById(invitation._id)).status, 'Pending')
+})

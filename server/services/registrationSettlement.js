@@ -5,6 +5,7 @@ const Invitation = require('../models/Invitation')
 const Notification = require('../models/Notification')
 const User = require('../models/User')
 const Festival = require('../models/Festival')
+const { runTransaction } = require('../utils/transactions')
 
 async function notify(recipientId, eventId, entryId, action, message) {
   const dedupeKey = [recipientId, eventId || 'none', entryId || 'none', action].join(':')
@@ -73,46 +74,51 @@ async function priorityDivision(entry) {
 }
 
 async function settleEvent(event, clock) {
-  if (!isOpen(event, clock)) return
-  let occupied = await Registration.countDocuments({ eventId: event._id, status: 'Confirmed' })
-  await Event.updateOne({ _id: event._id }, { $set: { registeredCount: occupied } })
-  let vacancies = event.capacity - occupied
-  if (vacancies <= 0) return
-
-  const waiting = await Registration.find({ eventId: event._id, status: 'Waiting' })
-  const ranked = []
-  for (const entry of waiting) ranked.push({ entry, division: await priorityDivision(entry) })
-  const ordered = rankClaims(ranked)
-
-  for (const { entry } of ordered) {
-    if (vacancies <= 0) break
-    if (!await claimEligible(entry)) continue
-    const claimed = await Registration.findOneAndUpdate(
-      { _id: entry._id, status: 'Waiting' },
-      { $set: { status: 'Claiming' } },
-      { new: true },
-    )
-    if (!claimed) continue
-    const capacityClaim = await Event.findOneAndUpdate(
-      { _id: event._id, $expr: { $lt: ['$registeredCount', '$capacity'] } },
-      { $inc: { registeredCount: 1 } },
-      { new: true },
-    )
-    if (!capacityClaim) {
-      await Registration.updateOne({ _id: entry._id, status: 'Claiming' }, { $set: { status: 'Waiting' } })
-      break
+  return runTransaction(async (session) => {
+    if (!isOpen(event, clock)) return
+    let occupied = await Registration.countDocuments({ eventId: event._id, status: 'Confirmed' }).session(session)
+    await Event.updateOne({ _id: event._id }, { $set: { registeredCount: occupied } }, { session })
+    let vacancies = event.capacity - occupied
+    if (vacancies <= 0) return
+    const waiting = await Registration.find({ eventId: event._id, status: 'Waiting' }).session(session)
+    const ranked = []
+    for (const entry of waiting) ranked.push({ entry, division: await priorityDivision(entry) })
+    for (const { entry } of rankClaims(ranked)) {
+      if (vacancies <= 0) break
+      if (!await claimEligible(entry)) continue
+      const claimed = await Registration.findOneAndUpdate(
+        { _id: entry._id, status: 'Waiting' },
+        { $set: { status: 'Claiming' } },
+        { new: true, session },
+      )
+      if (!claimed) continue
+      const capacityClaim = await Event.findOneAndUpdate(
+        { _id: event._id, $expr: { $lt: ['$registeredCount', '$capacity'] } },
+        { $inc: { registeredCount: 1 } },
+        { new: true, session },
+      )
+      if (!capacityClaim) {
+        await Registration.updateOne({ _id: entry._id, status: 'Claiming' }, { $set: { status: 'Waiting' } }, { session })
+        break
+      }
+      claimed.status = 'Confirmed'
+      claimed.confirmedAt = new Date()
+      await claimed.save({ session })
+      for (const memberId of await claimRoster(entry)) {
+        await Notification.create([{
+          recipientId: memberId,
+          eventId: event._id,
+          entryId: entry._id,
+          action: 'Promotion',
+          message: `${event.code}: entry promoted to confirmed`,
+          dedupeKey: `${memberId}:${event._id}:${entry._id}:Promotion`,
+        }], { session })
+      }
+      vacancies -= 1
     }
-    claimed.status = 'Confirmed'
-    claimed.confirmedAt = new Date()
-    await claimed.save()
-    const roster = await claimRoster(entry)
-    for (const memberId of roster) {
-      await notify(memberId, event._id, entry._id, 'Promotion', `${event.code}: entry promoted to confirmed`)
-    }
-    vacancies -= 1
-  }
-  occupied = await Registration.countDocuments({ eventId: event._id, status: 'Confirmed' })
-  await Event.updateOne({ _id: event._id }, { $set: { registeredCount: occupied } })
+    occupied = await Registration.countDocuments({ eventId: event._id, status: 'Confirmed' }).session(session)
+    await Event.updateOne({ _id: event._id }, { $set: { registeredCount: occupied } }, { session })
+  })
 }
 
 async function settleOpenEvents(clock) {
@@ -124,34 +130,48 @@ async function settleOpenEvents(clock) {
 
 async function processClockClosings(clock, previousClock) {
   const festival = await Festival.findById('festival')
-  const processed = new Set((festival?.processedClosingEventIds || []).map(String))
   const lower = previousClock ? new Date(previousClock).getTime() : null
   const upper = new Date(clock).getTime()
-  const closingFilter = {
+  const closingEvents = await Event.find({
     closing: { $lte: new Date(upper), ...(lower === null ? {} : { $gt: new Date(lower) }) },
-  }
-  const closingEvents = await Event.find(closingFilter)
+  }).sort({ closing: 1, code: 1 })
   for (const event of closingEvents) {
-    if (processed.has(String(event._id))) continue
-    const waiting = await Registration.find({ eventId: event._id, status: 'Waiting' })
-    for (const entry of waiting) {
-      entry.status = 'Expired'
-      entry.activeKey = undefined
-      await entry.save()
-      const roster = await claimRoster(entry)
-      for (const memberId of roster) {
-        await notify(memberId, event._id, entry._id, 'Waiting-list expiry', `${event.code}: waiting-list entry expired`)
+    await runTransaction(async (session) => {
+      const currentFestival = await Festival.findById('festival').session(session)
+      const processed = new Set((currentFestival.processedClosingEventIds || []).map(String))
+      if (processed.has(String(event._id))) return
+      const waiting = await Registration.find({ eventId: event._id, status: 'Waiting' }).session(session)
+      for (const entry of waiting) {
+        entry.status = 'Expired'
+        entry.activeKey = undefined
+        await entry.save({ session })
+        for (const memberId of await claimRoster(entry)) {
+          await Notification.create([{
+            recipientId: memberId,
+            eventId: event._id,
+            entryId: entry._id,
+            action: 'Waiting-list expiry',
+            message: `${event.code}: waiting-list entry expired`,
+            dedupeKey: `${memberId}:${event._id}:${entry._id}:Waiting-list expiry`,
+          }], { session })
+        }
+        if (entry.teamId) await Team.updateOne({ _id: entry.teamId }, { $set: { status: 'Open' } }, { session })
       }
-      if (entry.teamId) await Team.updateOne({ _id: entry.teamId }, { $set: { status: 'Open' } })
-    }
-    const pendingInvitations = await Invitation.find({ eventId: event._id, status: 'Pending' })
-    await Invitation.updateMany({ _id: { $in: pendingInvitations.map((invitation) => invitation._id) } }, { $set: { status: 'Expired' } })
-    for (const invitation of pendingInvitations) {
-      await notify(invitation.recipientId, event._id, null, 'Invitation expired', `${event.code}: team invitation expired`)
-    }
-    processed.add(String(event._id))
+      const pending = await Invitation.find({ eventId: event._id, status: 'Pending' }).session(session)
+      await Invitation.updateMany({ _id: { $in: pending.map((invitation) => invitation._id) } }, { $set: { status: 'Expired', respondedAt: new Date() } }, { session })
+      for (const invitation of pending) {
+        await Notification.create([{
+          recipientId: invitation.recipientId,
+          eventId: event._id,
+          action: 'Invitation expired',
+          message: `${event.code}: team invitation expired`,
+          dedupeKey: `${invitation.recipientId}:${event._id}:${invitation._id}:Expired`,
+        }], { session })
+      }
+      processed.add(String(event._id))
+      await Festival.updateOne({ _id: 'festival' }, { $set: { processedClosingEventIds: [...processed].map((id) => id) } }, { session })
+    })
   }
-  await Festival.updateOne({ _id: 'festival' }, { $set: { processedClosingEventIds: [...processed].map((id) => id) } })
 }
 
 module.exports = { notify, confirmedCount, isOpen, claimRoster, claimEligible, rankClaims, closingEventsForClock, settleEvent, settleOpenEvents, processClockClosings }
