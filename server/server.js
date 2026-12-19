@@ -5,8 +5,11 @@ const authRoutes = require("./routes/authRoutes");
 const eventRoutes = require("./routes/eventRoutes");
 const festivalRoutes = require("./routes/festivalRoutes");
 const userRoutes = require("./routes/userRoutes");
+const registrationRoutes = require("./routes/registrationRoutes");
 const { initializeStore } = require("./models/store");
 const { getRuntimeConfig } = require("./utils/runtimeConfig");
+const Festival = require("./models/Festival");
+const { processClockClosings, settleOpenEvents } = require("./services/registrationSettlement");
 
 const app = express();
 const runtimeConfig = getRuntimeConfig();
@@ -34,6 +37,9 @@ function ensureStoreInitialized() {
 app.use(async (req, res, next) => {
     try {
         await ensureStoreInitialized();
+        const festival = await Festival.findById('festival');
+        await processClockClosings(festival.clock);
+        await settleOpenEvents(festival.clock);
         next();
     } catch (error) {
         next(error);
@@ -44,6 +50,7 @@ app.use("/api/auth", authRoutes);
 app.use("/api/events", eventRoutes);
 app.use("/api/festival", festivalRoutes);
 app.use("/api/users", userRoutes);
+app.use("/api/registrations", registrationRoutes);
 
 app.get("/", (req, res) => {
     res.json({
@@ -63,7 +70,10 @@ const PORT = process.env.PORT || 5000;
 
 if (require.main === module) {
     ensureStoreInitialized()
-        .then(() => {
+        .then(async () => {
+            const festival = await Festival.findById('festival');
+            await processClockClosings(festival.clock);
+            await settleOpenEvents(festival.clock);
             app.listen(PORT, () => {
                 console.log(`Server running on port ${PORT}`);
             });

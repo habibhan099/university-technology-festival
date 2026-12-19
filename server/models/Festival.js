@@ -7,6 +7,7 @@ const festivalSchema = new mongoose.Schema(
     firstDate: { type: String, required: true },
     clock: { type: Date, required: true },
     datesLocked: { type: Boolean, default: false },
+    processedClosingEventIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Event' }],
   },
   { timestamps: true },
 )

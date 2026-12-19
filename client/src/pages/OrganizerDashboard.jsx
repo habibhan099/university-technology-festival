@@ -9,6 +9,8 @@ export default function OrganizerDashboard() {
   const [search, setSearch] = useState('')
   const [data, setData] = useState({ events: [], counts: {} })
   const [error, setError] = useState('')
+  const [inspection, setInspection] = useState(null)
+  const [reason, setReason] = useState({})
 
   useEffect(() => {
     const params = search.trim() ? `?search=${encodeURIComponent(search.trim())}` : ''
@@ -40,7 +42,7 @@ export default function OrganizerDashboard() {
       </div>
       <div className="table-wrap">
         <table>
-          <thead><tr><th>Code</th><th>Title</th><th>Format</th><th>Fee</th><th>Closing</th><th>State</th></tr></thead>
+          <thead><tr><th>Code</th><th>Title</th><th>Format</th><th>Fee</th><th>Closing</th><th>State</th><th>Actions</th></tr></thead>
           <tbody>
             {data.events.map((event) => (
               <tr key={event.code}>
@@ -50,12 +52,41 @@ export default function OrganizerDashboard() {
                 <td>{formatFee(event.fee)}</td>
                 <td>{formatDateTime(event.closing)}</td>
                 <td><span className={`status-badge status-${event.published ? event.state.toLowerCase() : 'draft'}`}>{event.published ? event.state : 'Draft'}</span></td>
+                <td><button className="button secondary" type="button" onClick={async () => {
+                  try {
+                    setInspection(await apiRequest(`/registrations/events/${event.code}/registrations`))
+                    setError('')
+                  } catch (requestError) { setError(requestError.message) }
+                }}>Inspect</button></td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
       {!data.events.length && <div className="empty-state"><Icon name="search" size={28} /><p>No events found.</p></div>}
+      {inspection && (
+        <section className="panel" style={{ marginTop: 18 }}>
+          <h2>{inspection.event.code} registrations</h2>
+          <p>Capacity {inspection.event.capacity} · Occupancy {inspection.event.occupied} · Vacancies {inspection.event.vacancies} · Queue {inspection.event.queueSize}</p>
+          {inspection.entries.map((entry) => (
+            <article className="panel" key={entry._id} style={{ marginBottom: 10 }}>
+              <strong>{entry.type} — {entry.status}</strong>
+              <p>{entry.roster?.length ? entry.roster.map((member) => member.name || member.email || member).join(', ') : entry.participantId?.name}</p>
+              {['Confirmed', 'Waiting'].includes(entry.status) && (
+                <div>
+                  <input aria-label={`Withdrawal reason for ${entry._id}`} placeholder="Mandatory reason" value={reason[entry._id] || ''} onChange={(change) => setReason((current) => ({ ...current, [entry._id]: change.target.value }))} />
+                  <button className="button" type="button" onClick={async () => {
+                    try {
+                      await apiRequest(`/registrations/entries/${entry._id}/withdraw`, { method: 'POST', body: JSON.stringify({ reason: reason[entry._id] || '' }) })
+                      setInspection(await apiRequest(`/registrations/events/${inspection.event.code}/registrations`))
+                    } catch (requestError) { setError(requestError.message) }
+                  }}>Withdraw</button>
+                </div>
+              )}
+            </article>
+          ))}
+        </section>
+      )}
     </DashboardShell>
   )
 }

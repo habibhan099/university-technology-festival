@@ -13,7 +13,7 @@ function getRuntimeConfig(env = process.env) {
   }
 
   if (!env.FRONTEND_URL) {
-    return { corsOrigin: true }
+    throw new Error('FRONTEND_URL must be configured in production.')
   }
 
   let frontendUrl
