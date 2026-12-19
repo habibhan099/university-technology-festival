@@ -20,6 +20,7 @@ const RevokedToken = require('../models/RevokedToken')
 const { signIn: authSignIn, logout: authLogout } = require('../controllers/authController')
 const { advanceClock } = require('../controllers/festivalController')
 const { authorize } = require('../middleware/auth')
+const { ownerEventRegistrations } = require('../controllers/registrationController')
 const { settleOpenEvents } = require('../services/registrationSettlement')
 const {
   registerWorkshop,
@@ -947,4 +948,101 @@ test('registration and withdrawal actions are rejected after closing', { timeout
   await withdrawEntry({ params: { entryId: entry._id }, user: { _id: participantId }, body: {} }, withdrawRes)
   assert.equal(withdrawRes.statusCode, 400)
   assert.equal(await Registration.countDocuments({}), beforeRegistrations)
+})
+
+test('organizer cannot view or withdraw another organizer event', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Notification.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-02', clock: new Date('2026-01-01T18:00:00Z') })
+  const ownerA = new mongoose.Types.ObjectId()
+  const ownerB = new mongoose.Types.ObjectId()
+  const entrant = new mongoose.Types.ObjectId()
+  const event = await Event.create({
+    code: 'PRIVATE', title: 'Private', description: 'Test', format: 'Workshop',
+    capacity: 2, fee: 0, opening: new Date('2025-12-31T18:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), published: true, ownerId: ownerA,
+  })
+  const entry = await Registration.create({
+    eventId: event._id, participantId: entrant, roster: [entrant], type: 'Individual',
+    status: 'Confirmed', submittedAt: new Date(), confirmedAt: new Date(), paymentStatus: 'NotRequired',
+  })
+  const view = await response()
+  await ownerEventRegistrations({ params: { code: event.code }, user: { _id: ownerB, role: 'Organizer' } }, view)
+  assert.equal(view.statusCode, 403)
+  const withdraw = await response()
+  await withdrawEntry({ params: { entryId: entry._id }, user: { _id: ownerB, role: 'Organizer' }, body: { reason: 'unauthorized' } }, withdraw)
+  assert.equal(withdraw.statusCode, 403)
+  assert.equal((await Registration.findById(entry._id)).status, 'Confirmed')
+})
+
+test('organizer view ranks claims and lists blocking members', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), ParticipantAllowance.init(), User.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-02', clock: new Date('2026-01-01T18:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const cUser = await User.create({ name: 'C', email: 'org-c@example.com', passwordHash: 'x', role: 'Participant', academicDivision: 'C' })
+  const bUser = await User.create({ name: 'B', email: 'org-b@example.com', passwordHash: 'x', role: 'Participant', academicDivision: 'B' })
+  await ParticipantAllowance.create({ userId: bUser._id, confirmedCount: 5 })
+  const event = await Event.create({
+    code: 'QUEUE', title: 'Queue', description: 'Test', format: 'Workshop',
+    capacity: 3, fee: 0, opening: new Date('2025-12-31T18:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), published: true, ownerId,
+  })
+  await Registration.create([
+    { eventId: event._id, participantId: bUser._id, roster: [bUser._id], type: 'Individual', status: 'Waiting', waitSeq: 1, divisionAtSubmission: 'B', submittedAt: new Date(), paymentStatus: 'NotRequired' },
+    { eventId: event._id, participantId: cUser._id, roster: [cUser._id], type: 'Individual', status: 'Waiting', waitSeq: 2, divisionAtSubmission: 'C', submittedAt: new Date(), paymentStatus: 'NotRequired' },
+  ])
+  const res = await response()
+  await ownerEventRegistrations({ params: { code: event.code }, user: { _id: ownerId, role: 'Organizer' } }, res)
+  assert.equal(res.statusCode, 200)
+  assert.equal((res.body.waiting[0].participantId._id || res.body.waiting[0].participantId).toString(), cUser._id.toString())
+  const blocking = res.body.orderedClaims[1].blockingMembers[0]
+  assert.equal((blocking._id || blocking).toString(), bUser._id.toString())
+})
+
+test('owner withdrawal without reason changes nothing', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Notification.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-02', clock: new Date('2026-01-01T18:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const entrantId = new mongoose.Types.ObjectId()
+  const event = await Event.create({
+    code: 'REASON', title: 'Reason', description: 'Test', format: 'Workshop',
+    capacity: 2, fee: 0, opening: new Date('2025-12-31T18:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), published: true, ownerId,
+  })
+  const entry = await Registration.create({
+    eventId: event._id, participantId: entrantId, roster: [entrantId], type: 'Individual',
+    status: 'Confirmed', submittedAt: new Date(), confirmedAt: new Date(), paymentStatus: 'NotRequired',
+  })
+  const beforeNotices = await Notification.countDocuments({})
+  const res = await response()
+  await withdrawEntry({ params: { entryId: entry._id }, user: { _id: ownerId, role: 'Organizer' }, body: {} }, res)
+  assert.equal(res.statusCode, 400)
+  assert.equal((await Registration.findById(entry._id)).status, 'Confirmed')
+  assert.equal(await Notification.countDocuments({}), beforeNotices)
 })

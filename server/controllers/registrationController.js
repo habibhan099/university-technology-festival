@@ -11,6 +11,7 @@ const EntryMember = require('../models/EntryMember')
 const TeamMembership = require('../models/TeamMembership')
 const WaitSequence = require('../models/WaitSequence')
 const { createNotice } = require('../utils/notices')
+const { rankClaims } = require('../services/registrationSettlement')
 const { runTransaction } = require('../utils/transactions')
 const {
   notify,
@@ -621,11 +622,15 @@ async function ownerEventRegistrations(req, res) {
     .populate('originalCaptainId', 'name email academicDivision')
     .sort({ submittedAt: 1 })
   const waiting = entries.filter((entry) => entry.status === 'Waiting')
+  const rankedWaiting = rankClaims(waiting.map((entry) => ({ entry }))).map(({ entry }) => entry)
   const blocked = []
-  for (const entry of waiting) {
+  for (const entry of rankedWaiting) {
     const blockingMembers = []
     for (const memberId of entry.roster || []) {
-      if (await confirmedCount(memberId) >= 5) blockingMembers.push(memberId)
+      const allowance = await ParticipantAllowance.findOne({ userId: memberId })
+      if ((allowance?.confirmedCount || 0) >= 5 || (!allowance && await confirmedCount(memberId) >= 5)) {
+        blockingMembers.push(memberId)
+      }
     }
     if (blockingMembers.length) blocked.push({ entryId: entry._id, memberIds: blockingMembers })
   }
@@ -633,7 +638,14 @@ async function ownerEventRegistrations(req, res) {
   return res.json({
     event: { code: event.code, title: event.title, capacity: event.capacity, occupied, vacancies: Math.max(0, event.capacity - occupied), queueSize: waiting.length },
     entries,
-    waiting,
+    waiting: rankedWaiting,
+    orderedClaims: rankedWaiting.map((entry) => ({
+      entryId: entry._id,
+      status: entry.status,
+      waitSeq: entry.waitSeq,
+      divisionAtSubmission: entry.divisionAtSubmission,
+      blockingMembers: blocked.find((claim) => String(claim.entryId) === String(entry._id))?.memberIds || [],
+    })),
     blocked,
   })
 }
