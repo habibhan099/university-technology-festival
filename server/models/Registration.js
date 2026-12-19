@@ -38,7 +38,7 @@ const registrationSchema = new mongoose.Schema(
   { timestamps: true },
 )
 
-registrationSchema.index({ eventId: 1, participantId: 1 })
+registrationSchema.index({ eventId: 1, participantId: 1 }, { name: 'event_participant_lookup' })
 registrationSchema.index({ eventId: 1, status: 1, submittedAt: 1 })
 registrationSchema.index({ eventId: 1, roster: 1, status: 1 })
 registrationSchema.index({ eventId: 1, status: 1, divisionAtSubmission: 1, waitSeq: 1 })
