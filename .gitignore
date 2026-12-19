@@ -1,3 +1,11 @@
 node_modules/
+client/node_modules/
+server/node_modules/
 client/dist/
+.vercel/
 .env
+server/.env
+.env.*
+server/.env.*
+!.env.example
+!server/.env.example
