@@ -13,6 +13,8 @@ const { getSecret, authorize } = require('../middleware/auth')
 const { createLoginRateLimiter } = require('../middleware/loginRateLimiter')
 const { validateRegistration } = require('../controllers/authController')
 const { validateEventInput } = require('../controllers/eventController')
+const { currentAllocation } = require('../controllers/festivalFeaturesController')
+const Event = require('../models/Event')
 const User = require('../models/User')
 
 test('Pakistan date parsers reject impossible dates and times', () => {
@@ -152,6 +154,46 @@ test('authorization middleware denies missing roles and permits allowed roles', 
 
   assert.equal(invoke({ role: 'Organizer' }).statusCode, 403)
   assert.equal(invoke({ role: 'Participant' }).proceeded, true)
+})
+
+test('allocation retrieval requires event ownership or administrator role', async () => {
+  const originalFindOne = Event.findOne
+  const ownerId = '507f1f77bcf86cd799439011'
+  Event.findOne = () => ({
+    populate() { return this },
+    lean() {
+      return Promise.resolve({
+        code: 'OWNED',
+        ownerId,
+        venueId: null,
+        festivalDay: 1,
+        sessionStart: '09:00',
+        sessionEnd: '10:00',
+        scheduleVersion: 2,
+      })
+    },
+  })
+
+  const invoke = async (user) => {
+    let statusCode = 200
+    let body
+    await currentAllocation(
+      { params: { code: 'OWNED' }, user },
+      {
+        status(code) { statusCode = code; return this },
+        json(value) { body = value; return this },
+      },
+    )
+    return { statusCode, body }
+  }
+
+  try {
+    assert.equal((await invoke({ _id: ownerId, role: 'Organizer' })).statusCode, 200)
+    assert.equal((await invoke({ _id: '507f1f77bcf86cd799439012', role: 'Organizer' })).statusCode, 403)
+    assert.equal((await invoke({ _id: '507f1f77bcf86cd799439012', role: 'Admin' })).statusCode, 200)
+  } finally {
+    Event.findOne = originalFindOne
+  }
 })
 
 test('JWT secret has no fallback and production requires a strong secret', () => {
