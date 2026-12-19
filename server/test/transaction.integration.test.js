@@ -19,6 +19,7 @@ const { settleOpenEvents } = require('../services/registrationSettlement')
 const {
   registerWorkshop,
   submitTeam,
+  participantEntries,
   withdrawEntry,
   respondInvitation,
   revokeInvitation,
@@ -681,4 +682,84 @@ test('forming a team expires participant pending invitations for the competition
   assert.equal(expired.status, 'Expired')
   assert.equal(expired.outcome, 'Expired')
   assert.ok(expired.respondedAt)
+})
+
+test('history snapshot remains unchanged after roster change and promotion preserves entry', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), ParticipantAllowance.init(), EntryMember.init(), Team.init(), TeamMembership.init(), User.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const captainId = new mongoose.Types.ObjectId()
+  const memberId = new mongoose.Types.ObjectId()
+  await User.create([
+    { _id: captainId, name: 'Captain Snapshot', email: 'snapshot-captain@example.com', passwordHash: 'x', role: 'Participant', academicDivision: 'C' },
+    { _id: memberId, name: 'Member Snapshot', email: 'snapshot-member@example.com', passwordHash: 'x', role: 'Participant', academicDivision: 'B' },
+  ])
+  const event = await Event.create({
+    code: 'HIST', title: 'History', description: 'Test', format: 'Competition',
+    capacity: 1, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 0, published: true, ownerId,
+  })
+  const team = await Team.create({ name: 'Snapshot Team', eventId: event._id, captainId, memberIds: [captainId, memberId] })
+  const submittedAt = new Date('2026-01-01T00:00:00Z')
+  const entry = await Registration.create({
+    eventId: event._id, teamId: team._id, roster: [captainId, memberId],
+    originalCaptainId: captainId, type: 'Team', status: 'Waiting', submittedAt, waitSeq: 1,
+    divisionAtSubmission: 'C', captainAtSubmission: captainId,
+    rosterAtSubmission: [{ userId: captainId, name: 'Captain Snapshot' }, { userId: memberId, name: 'Member Snapshot' }],
+    captainAtSubmissionSnapshot: { userId: captainId, name: 'Captain Snapshot' },
+    confirmedAt: null, paymentStatus: 'NotRequired',
+  })
+  await Team.updateOne({ _id: team._id }, { $set: { memberIds: [memberId] } })
+  await settleOpenEvents(new Date('2026-01-01T00:00:00Z'))
+  const promoted = await Registration.findById(entry._id)
+  assert.equal(String(promoted._id), String(entry._id))
+  assert.equal(promoted.submittedAt.getTime(), submittedAt.getTime())
+  assert.ok(promoted.confirmedAt)
+  assert.deepEqual(promoted.rosterAtSubmission.map((member) => member.name), ['Captain Snapshot', 'Member Snapshot'])
+  assert.equal(promoted.captainAtSubmissionSnapshot.name, 'Captain Snapshot')
+})
+
+test('every team member sees the same entry in participant history', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Registration.init(), User.init()])
+  const ownerId = new mongoose.Types.ObjectId()
+  const users = [
+    await User.create({ name: 'One', email: 'history-one@example.com', passwordHash: 'x', role: 'Participant', academicDivision: 'C' }),
+    await User.create({ name: 'Two', email: 'history-two@example.com', passwordHash: 'x', role: 'Participant', academicDivision: 'C' }),
+  ]
+  const event = await Event.create({
+    code: 'TEAMHIST', title: 'Team History', description: 'Test', format: 'Competition',
+    capacity: 5, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), published: true, ownerId,
+  })
+  const entry = await Registration.create({
+    eventId: event._id, roster: users.map((user) => user._id), type: 'Team', status: 'Waiting',
+    submittedAt: new Date(), waitSeq: 1, divisionAtSubmission: 'C', captainAtSubmission: users[0]._id,
+    rosterAtSubmission: users.map((user) => ({ userId: user._id, name: user.name })),
+    captainAtSubmissionSnapshot: { userId: users[0]._id, name: users[0].name },
+    paymentStatus: 'NotRequired',
+  })
+  for (const user of users) {
+    const res = await response()
+    await participantEntries({ user }, res)
+    assert.equal(res.statusCode, 200)
+    assert.equal(res.body.history[0].entryId.toString(), entry._id.toString())
+  }
 })

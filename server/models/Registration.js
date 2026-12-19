@@ -18,6 +18,14 @@ const registrationSchema = new mongoose.Schema(
     waitSeq: { type: Number },
     divisionAtSubmission: { type: String, enum: ['A', 'B', 'C'] },
     captainAtSubmission: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    rosterAtSubmission: [{
+      userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+      name: { type: String, required: true },
+    }],
+    captainAtSubmissionSnapshot: {
+      userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      name: String,
+    },
     confirmedAt: Date,
     withdrawnAt: Date,
     withdrawalReason: String,

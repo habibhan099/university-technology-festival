@@ -28,7 +28,30 @@ async function participantEntries(req, res) {
     roster: req.user._id,
     status: 'Confirmed',
   })
-  return res.json({ entries, confirmedCount: confirmed, remainingAllowance: Math.max(0, 5 - confirmed) })
+  const history = await Promise.all(entries.map(async (entry) => {
+    const event = await Event.findById(entry.eventId?._id || entry.eventId).select('code').lean()
+    const captainId = entry.captainAtSubmissionSnapshot?.userId || entry.captainAtSubmission || entry.originalCaptainId
+    const captain = captainId ? await User.findById(captainId).select('name').lean() : null
+    const roster = entry.rosterAtSubmission?.length
+      ? entry.rosterAtSubmission
+      : await Promise.all((entry.roster || []).map(async (userId) => {
+          const user = await User.findById(userId).select('name').lean()
+          return { userId, name: user?.name || '' }
+        }))
+    return {
+      entryId: entry._id,
+      eventCode: event?.code || '',
+      rosterAtSubmission: roster,
+      captainAtSubmission: entry.captainAtSubmissionSnapshot || {
+        userId: captainId,
+        name: captain?.name || '',
+      },
+      submittedAt: entry.submittedAt,
+      confirmedAt: entry.confirmedAt || null,
+      status: entry.status,
+    }
+  }))
+  return res.json({ entries, history, confirmedCount: confirmed, remainingAllowance: Math.max(0, 5 - confirmed) })
 }
 
 async function registerWorkshop(req, res) {
@@ -113,6 +136,10 @@ async function registerWorkshop(req, res) {
         confirmedAt: status === 'Confirmed' ? new Date(festival.clock) : undefined,
         paymentStatus: 'NotRequired',
       }], { session })
+      const entrantName = req.user.name || 'Participant'
+      created.rosterAtSubmission = [{ userId: req.user._id, name: entrantName }]
+      created.captainAtSubmissionSnapshot = { userId: req.user._id, name: entrantName }
+      await created.save({ session })
       if (status === 'Waiting') {
         const counter = await WaitSequence.findOneAndUpdate(
           { _id: 'global' },
@@ -371,6 +398,11 @@ async function submitTeam(req, res) {
         confirmedAt: status === 'Confirmed' ? new Date(festival.clock) : undefined,
         paymentStatus: 'NotRequired',
       }], { session })
+      const rosterUsers = await User.find({ _id: { $in: team.memberIds } }).select('_id name').session(session)
+      const captain = await User.findById(team.captainId).select('name').session(session)
+      entry.rosterAtSubmission = rosterUsers.map((user) => ({ userId: user._id, name: user.name }))
+      entry.captainAtSubmissionSnapshot = { userId: team.captainId, name: captain?.name || '' }
+      await entry.save({ session })
       if (status === 'Waiting') {
         const counter = await WaitSequence.findOneAndUpdate(
           { _id: 'global' },
