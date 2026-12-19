@@ -3,6 +3,7 @@ const assert = require('node:assert/strict')
 const mongoose = require('mongoose')
 
 process.env.MONGOMS_VERSION = '8.0.12'
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'p36-integration-test-secret-32bytes'
 const { MongoMemoryReplSet } = require('mongodb-memory-server')
 const Event = require('../models/Event')
 const Festival = require('../models/Festival')
@@ -15,12 +16,16 @@ const EntryMember = require('../models/EntryMember')
 const TeamMembership = require('../models/TeamMembership')
 const WaitSequence = require('../models/WaitSequence')
 const User = require('../models/User')
+const RevokedToken = require('../models/RevokedToken')
+const { signIn: authSignIn, logout: authLogout } = require('../controllers/authController')
 const { settleOpenEvents } = require('../services/registrationSettlement')
 const {
   registerWorkshop,
   submitTeam,
   participantEntries,
   withdrawEntry,
+  notifications,
+  markNotificationRead,
   respondInvitation,
   revokeInvitation,
   inviteMember,
@@ -762,4 +767,101 @@ test('every team member sees the same entry in participant history', { timeout: 
     assert.equal(res.statusCode, 200)
     assert.equal(res.body.history[0].entryId.toString(), entry._id.toString())
   }
+})
+
+test('duplicate and rejected actions create no extra notices', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Notification.init(), ParticipantAllowance.init(), EntryMember.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const participantId = new mongoose.Types.ObjectId()
+  const event = await Event.create({
+    code: 'NOTICE', title: 'Notice', description: 'Test', format: 'Workshop',
+    capacity: 2, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 0, published: true, ownerId,
+  })
+  const first = await response()
+  await registerWorkshop({ params: { code: event.code }, user: { _id: participantId } }, first)
+  const countAfterFirst = await Notification.countDocuments({ recipientId: participantId })
+  assert.equal(countAfterFirst, 1)
+  const duplicate = await response()
+  await registerWorkshop({ params: { code: event.code }, user: { _id: participantId } }, duplicate)
+  assert.equal(duplicate.statusCode, 409)
+  assert.equal(await Notification.countDocuments({ recipientId: participantId }), countAfterFirst)
+
+  const entry = await Registration.findOne({ eventId: event._id, participantId })
+  const repeat = await response()
+  await withdrawEntry({ params: { entryId: entry._id }, user: { _id: participantId }, body: {} }, repeat)
+  const countAfterWithdraw = await Notification.countDocuments({ recipientId: participantId })
+  assert.equal(repeat.statusCode, 200)
+  const repeatWithdraw = await response()
+  await withdrawEntry({ params: { entryId: entry._id }, user: { _id: participantId }, body: {} }, repeatWithdraw)
+  assert.equal(repeatWithdraw.statusCode, 409)
+  assert.equal(await Notification.countDocuments({ recipientId: participantId }), countAfterWithdraw)
+})
+
+test('mark-read and unread count persist across sign-out/sign-in', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Notification.init(), RevokedToken.init(), User.init()])
+  const bcrypt = require('bcryptjs')
+  const user = await User.create({
+    name: 'Notice User',
+    email: 'notice-session@example.com',
+    passwordHash: await bcrypt.hash('password', 4),
+    role: 'Participant',
+    academicDivision: 'C',
+  })
+  const notice = await Notification.create({
+    recipientId: user._id,
+    action: 'Confirmed',
+    message: 'TEST: entry confirmed',
+  })
+  const notificationRes = await response()
+  await notifications({ user }, notificationRes)
+  assert.equal(notificationRes.body.unreadCount, 1)
+
+  const markRes = await response()
+  await markNotificationRead({ user, params: { notificationId: notice._id } }, markRes)
+  const afterRead = await response()
+  await notifications({ user }, afterRead)
+  assert.equal(afterRead.body.unreadCount, 0)
+  assert.equal((await Notification.findById(notice._id)).read, true)
+
+  const signInRes = await response()
+  await authSignIn({
+    body: { email: user.email, password: 'password' },
+    loginRateLimitKey: 'notice-session',
+  }, signInRes)
+  assert.ok(signInRes.body.token)
+  const logoutRes = await response()
+  await authLogout({
+    authPayload: { exp: Math.floor(Date.now() / 1000) + 3600 },
+    authToken: signInRes.body.token,
+  }, logoutRes)
+  assert.equal(logoutRes.body.message, 'Signed out.')
+  const secondSignInRes = await response()
+  await authSignIn({
+    body: { email: user.email, password: 'password' },
+    loginRateLimitKey: 'notice-session-2',
+  }, secondSignInRes)
+  assert.ok(secondSignInRes.body.token)
+  const afterSignIn = await response()
+  await notifications({ user }, afterSignIn)
+  assert.equal(afterSignIn.body.unreadCount, 0)
 })

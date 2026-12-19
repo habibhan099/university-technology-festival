@@ -130,6 +130,7 @@ export default function ParticipantDashboard() {
               await apiRequest(`/registrations/notifications/${notification._id}/read`, { method: 'PUT' })
               setNotifications((current) => current.map((item) => item._id === notification._id ? { ...item, read: true } : item))
               setUnreadCount((count) => Math.max(0, count - 1))
+              window.dispatchEvent(new Event('festival-notice-read'))
             }}>Mark read</button>
           )}
         </article>

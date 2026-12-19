@@ -10,6 +10,7 @@ const ParticipantAllowance = require('../models/ParticipantAllowance')
 const EntryMember = require('../models/EntryMember')
 const TeamMembership = require('../models/TeamMembership')
 const WaitSequence = require('../models/WaitSequence')
+const { createNotice } = require('../utils/notices')
 const { runTransaction } = require('../utils/transactions')
 const {
   notify,
@@ -155,14 +156,13 @@ async function registerWorkshop(req, res) {
         user: req.user._id,
         active: true,
       }], { session })
-      await Notification.create([{
+      await createNotice(session, {
         recipientId: req.user._id,
         eventId: event._id,
         entryId: created._id,
         action: status === 'Confirmed' ? 'Confirmed' : 'Waiting',
         message: `${event.code}: ${status === 'Confirmed' ? 'registration confirmed' : 'added to waiting list'}`,
-        dedupeKey: `${req.user._id}:${event._id}:${created._id}:${status === 'Confirmed' ? 'Confirmed' : 'Waiting'}`,
-      }], { session })
+      })
       return created
     })
     return res.status(201).json({ entry })
@@ -283,14 +283,13 @@ async function respondInvitation(req, res) {
       found.outcome = decision
       found.respondedAt = new Date()
       await found.save({ session })
-      await Notification.create([{
+      await createNotice(session, {
         recipientId: team.captainId,
         eventId: event._id,
-        entryId: null,
+        invitationId: found._id,
         action: decision === 'Accepted' ? 'Invitation accepted' : 'Invitation declined',
         message: `${req.user.name} ${decision.toLowerCase()} invitation to ${team.name}`,
-        dedupeKey: `${team.captainId}:${event._id}:${found._id}:${decision}`,
-      }], { session })
+      })
       return found
     })
     return res.json({ invitation })
@@ -312,13 +311,13 @@ async function revokeInvitation(req, res) {
       found.outcome = 'Revoked'
       found.respondedAt = new Date()
       await found.save({ session })
-      await Notification.create([{
+      await createNotice(session, {
         recipientId: found.recipientId,
         eventId: found.eventId,
+        invitationId: found._id,
         action: 'Invitation revoked',
         message: `Invitation to ${team.name} was revoked`,
-        dedupeKey: `${found.recipientId}:${found.eventId}:${found._id}:Revoked`,
-      }], { session })
+      })
       return found
     })
     return res.json({ invitation })
@@ -433,14 +432,13 @@ async function submitTeam(req, res) {
         }], { session })
       }
       for (const memberId of team.memberIds) {
-        await Notification.create([{
+        await createNotice(session, {
           recipientId: memberId,
           eventId: event._id,
           entryId: entry._id,
           action: status,
           message: `${event.code}: team ${team.name} ${status === 'Confirmed' ? 'confirmed' : 'placed on waiting list'}`,
-          dedupeKey: `${memberId}:${event._id}:${entry._id}:${status}`,
-        }], { session })
+        })
       }
       return { entry, blocked }
     })
@@ -486,14 +484,13 @@ async function withdrawEntry(req, res) {
       if (found.teamId) await Team.updateOne({ _id: found.teamId }, { $set: { status: 'Open' } }, { session })
       const recipients = found.roster?.length ? found.roster : [found.participantId]
       for (const memberId of recipients) {
-        await Notification.create([{
+        await createNotice(session, {
           recipientId: memberId,
           eventId: event._id,
           entryId: found._id,
           action: 'Withdrawn',
           message: `${event.code}: entry withdrawn${reason ? ` - ${reason}` : ''}`,
-          dedupeKey: `${memberId}:${event._id}:${found._id}:Withdrawn`,
-        }], { session })
+        })
       }
       return { found, wasConfirmed, clock: festival.clock }
     })
@@ -512,7 +509,10 @@ async function notifications(req, res) {
 }
 
 async function markNotificationRead(req, res) {
-  await Notification.updateOne({ _id: req.params.notificationId, recipientId: req.user._id }, { $set: { read: true } })
+  await Notification.updateOne(
+    { _id: req.params.notificationId, recipientId: req.user._id },
+    { $set: { read: true } },
+  )
   return res.json({ ok: true })
 }
 
