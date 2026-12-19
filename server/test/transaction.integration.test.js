@@ -10,6 +10,7 @@ const Registration = require('../models/Registration')
 const Notification = require('../models/Notification')
 const Team = require('../models/Team')
 const Invitation = require('../models/Invitation')
+const ParticipantAllowance = require('../models/ParticipantAllowance')
 const {
   registerWorkshop,
   submitTeam,
@@ -179,4 +180,117 @@ test('rejected wrapped team and invitation actions change nothing', { timeout: 1
   assert.equal(await Notification.countDocuments({}), beforeNotifications)
   assert.equal((await Team.findById(team._id)).status, 'Open')
   assert.equal((await Invitation.findById(invitation._id)).status, 'Pending')
+})
+
+test('capacity and allowance concurrency for parallel workshop requests', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Notification.init(), ParticipantAllowance.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const event = await Event.create({
+    code: 'C20', title: 'One Seat', description: 'Test', format: 'Workshop',
+    capacity: 1, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 0, published: true, ownerId,
+  })
+  const participantIds = Array.from({ length: 20 }, () => new mongoose.Types.ObjectId())
+  const results = await Promise.all(participantIds.map(async (participantId) => {
+    const res = await response()
+    await registerWorkshop({ params: { code: event.code }, user: { _id: participantId } }, res)
+    return res.statusCode
+  }))
+  assert.equal(results.filter((status) => status === 201).length, 20)
+  const confirmed = await Registration.countDocuments({ eventId: event._id, status: 'Confirmed' })
+  assert.equal(confirmed, 1)
+  const waiting = await Registration.countDocuments({ eventId: event._id, status: 'Waiting' })
+  assert.equal(waiting, 19)
+  assert.equal((await Event.findById(event._id)).registeredCount, 1)
+})
+
+test('allowance limit declines free seat and waiting remains allowed when full', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Notification.init(), ParticipantAllowance.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const participantId = new mongoose.Types.ObjectId()
+  await ParticipantAllowance.create({ userId: participantId, confirmedCount: 5 })
+  const freeEvent = await Event.create({
+    code: 'FREE', title: 'Free', description: 'Test', format: 'Workshop',
+    capacity: 1, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 0, published: true, ownerId,
+  })
+  const freeRes = await response()
+  await registerWorkshop({ params: { code: freeEvent.code }, user: { _id: participantId } }, freeRes)
+  assert.equal(freeRes.statusCode, 409)
+  assert.equal(await Registration.countDocuments({ eventId: freeEvent._id }), 0)
+
+  const fullEvent = await Event.create({
+    code: 'FULL', title: 'Full', description: 'Test', format: 'Workshop',
+    capacity: 1, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 1, published: true, ownerId,
+  })
+  await Registration.create({
+    eventId: fullEvent._id, participantId: new mongoose.Types.ObjectId(), roster: [new mongoose.Types.ObjectId()],
+    type: 'Individual', status: 'Confirmed', submittedAt: new Date(), paymentStatus: 'NotRequired',
+  })
+  const fullRes = await response()
+  await registerWorkshop({ params: { code: fullEvent.code }, user: { _id: participantId } }, fullRes)
+  assert.equal(fullRes.statusCode, 201)
+  const waiting = await Registration.findOne({ eventId: fullEvent._id, participantId })
+  assert.equal(waiting.status, 'Waiting')
+})
+
+test('simultaneous teams sharing a member cannot exceed allowance', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Notification.init(), ParticipantAllowance.init(), Team.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const sharedId = new mongoose.Types.ObjectId()
+  await ParticipantAllowance.create({ userId: sharedId, confirmedCount: 4 })
+  const event = await Event.create({
+    code: 'TEAMLIMIT', title: 'Team Limit', description: 'Test', format: 'Competition',
+    capacity: 6, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 0, published: true, ownerId,
+  })
+  const teams = []
+  for (let i = 0; i < 6; i += 1) {
+    teams.push(await Team.create({
+      name: `Team ${i}`,
+      eventId: event._id,
+      captainId: sharedId,
+      memberIds: [sharedId, new mongoose.Types.ObjectId(), new mongoose.Types.ObjectId()],
+    }))
+  }
+  const results = await Promise.all(teams.map(async (team) => {
+    const res = await response()
+    await submitTeam({ params: { teamId: team._id }, user: { _id: sharedId } }, res)
+    return res.statusCode
+  }))
+  const sharedAllowance = await ParticipantAllowance.findOne({ userId: sharedId })
+  assert.ok(sharedAllowance.confirmedCount <= 5)
+  assert.equal(await Registration.countDocuments({ eventId: event._id, roster: sharedId, status: 'Confirmed' }), sharedAllowance.confirmedCount - 4)
+  assert.ok(results.some((status) => status === 201))
 })

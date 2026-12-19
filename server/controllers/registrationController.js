@@ -6,6 +6,7 @@ const Team = require('../models/Team')
 const Invitation = require('../models/Invitation')
 const Notification = require('../models/Notification')
 const User = require('../models/User')
+const ParticipantAllowance = require('../models/ParticipantAllowance')
 const { runTransaction } = require('../utils/transactions')
 const {
   notify,
@@ -54,9 +55,47 @@ async function registerWorkshop(req, res) {
       }
 
       const occupied = await Registration.countDocuments({ eventId: event._id, status: 'Confirmed' }).session(session)
-      const allowanceUsed = await confirmedCount(req.user._id, session)
+      await Event.updateOne({ _id: event._id }, { $set: { registeredCount: occupied } }, { session })
+
+      let allowance = await ParticipantAllowance.findOne({ userId: req.user._id }).session(session)
+      if (!allowance) {
+        const derived = await Registration.countDocuments({ status: 'Confirmed', roster: req.user._id }).session(session)
+        allowance = await ParticipantAllowance.findOneAndUpdate(
+          { userId: req.user._id },
+          { $setOnInsert: { confirmedCount: derived } },
+          { upsert: true, new: true, session },
+        )
+      }
+
+      const full = occupied >= event.capacity
+      if (!full && allowance.confirmedCount >= 5) {
+        const error = new Error('Participant allowance is exhausted.')
+        error.statusCode = 409
+        throw error
+      }
+
       let status = 'Waiting'
-      if (occupied < event.capacity && allowanceUsed < 5) status = 'Confirmed'
+      if (!full) {
+        const seat = await Event.findOneAndUpdate(
+          { _id: event._id, $expr: { $lt: ['$registeredCount', '$capacity'] } },
+          { $inc: { registeredCount: 1 } },
+          { new: true, session },
+        )
+        if (seat) {
+          const allowanceReservation = await ParticipantAllowance.findOneAndUpdate(
+            { userId: req.user._id, confirmedCount: { $lt: 5 } },
+            { $inc: { confirmedCount: 1 } },
+            { new: true, session },
+          )
+          if (!allowanceReservation) {
+            await Event.updateOne({ _id: event._id }, { $inc: { registeredCount: -1 } }, { session })
+            const error = new Error('Participant allowance is exhausted.')
+            error.statusCode = 409
+            throw error
+          }
+          status = 'Confirmed'
+        }
+      }
       const [created] = await Registration.create([{
         eventId: event._id,
         participantId: req.user._id,
@@ -65,7 +104,7 @@ async function registerWorkshop(req, res) {
         status,
         submittedAt: new Date(),
         activeKey: `event:${event._id}:participant:${req.user._id}`,
-        confirmedAt: status === 'Confirmed' ? new Date() : undefined,
+        confirmedAt: status === 'Confirmed' ? new Date(festival.clock) : undefined,
         paymentStatus: 'NotRequired',
       }], { session })
       await Notification.create([{
@@ -202,11 +241,42 @@ async function submitTeam(req, res) {
         if (activeOverlap) throw Object.assign(new Error('One or more team members have another active entry for this event.'), { statusCode: 409 })
       }
       const occupied = await Registration.countDocuments({ eventId: event._id, status: 'Confirmed' }).session(session)
+      await Event.updateOne({ _id: event._id }, { $set: { registeredCount: occupied } }, { session })
       const blocked = []
       for (const memberId of team.memberIds) {
-        if (await confirmedCount(memberId, session) >= 5) blocked.push(memberId)
+        let allowance = await ParticipantAllowance.findOne({ userId: memberId }).session(session)
+        if (!allowance) {
+          const derived = await Registration.countDocuments({ status: 'Confirmed', roster: memberId }).session(session)
+          allowance = await ParticipantAllowance.findOneAndUpdate(
+            { userId: memberId },
+            { $setOnInsert: { confirmedCount: derived } },
+            { upsert: true, new: true, session },
+          )
+        }
+        if (allowance.confirmedCount >= 5) blocked.push(memberId)
       }
-      const status = occupied < event.capacity && blocked.length === 0 ? 'Confirmed' : 'Waiting'
+      if (occupied < event.capacity && blocked.length) {
+        throw Object.assign(new Error('One or more team members have exhausted their allowance.'), { statusCode: 409 })
+      }
+      let status = 'Waiting'
+      if (occupied < event.capacity) {
+        const seat = await Event.findOneAndUpdate(
+          { _id: event._id, $expr: { $lt: ['$registeredCount', '$capacity'] } },
+          { $inc: { registeredCount: 1 } },
+          { new: true, session },
+        )
+        if (seat) {
+          for (const memberId of team.memberIds) {
+            const reservation = await ParticipantAllowance.findOneAndUpdate(
+              { userId: memberId, confirmedCount: { $lt: 5 } },
+              { $inc: { confirmedCount: 1 } },
+              { new: true, session },
+            )
+            if (!reservation) throw Object.assign(new Error('Participant allowance changed.'), { statusCode: 409 })
+          }
+          status = 'Confirmed'
+        }
+      }
       const [entry] = await Registration.create([{
         eventId: event._id,
         teamId: team._id,
@@ -216,7 +286,7 @@ async function submitTeam(req, res) {
         status,
         submittedAt: new Date(),
         activeKey: `event:${event._id}:team:${team._id}`,
-        confirmedAt: status === 'Confirmed' ? new Date() : undefined,
+        confirmedAt: status === 'Confirmed' ? new Date(festival.clock) : undefined,
         paymentStatus: 'NotRequired',
       }], { session })
       team.status = 'Locked'
@@ -267,12 +337,19 @@ async function withdrawEntry(req, res) {
       if (isOwner && req.user.role !== 'Admin' && !String(req.body.reason || '').trim()) throw Object.assign(new Error('A withdrawal reason is required.'), { statusCode: 400 })
       if (found.status === 'Withdrawn') throw Object.assign(new Error('Entry has already been withdrawn.'), { statusCode: 409 })
       const reason = String(req.body.reason || '').trim()
+      const wasConfirmed = found.status === 'Confirmed'
       found.status = 'Withdrawn'
       found.activeKey = undefined
       found.withdrawnAt = new Date()
       found.withdrawalReason = reason
       found.withdrawnBy = req.user._id
       await found.save({ session })
+      if (wasConfirmed) {
+        for (const memberId of found.roster?.length ? found.roster : [found.participantId]) {
+          if (memberId) await ParticipantAllowance.updateOne({ userId: memberId, confirmedCount: { $gt: 0 } }, { $inc: { confirmedCount: -1 } }, { session })
+        }
+        await Event.updateOne({ _id: event._id, registeredCount: { $gt: 0 } }, { $inc: { registeredCount: -1 } }, { session })
+      }
       if (found.teamId) await Team.updateOne({ _id: found.teamId }, { $set: { status: 'Open' } }, { session })
       const recipients = found.roster?.length ? found.roster : [found.participantId]
       for (const memberId of recipients) {
