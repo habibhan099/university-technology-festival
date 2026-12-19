@@ -15,8 +15,8 @@ const {
   notify,
   confirmedCount,
   isOpen,
-  settleEvent,
   settleOpenEvents,
+  settleEvent,
   processClockClosings,
 } = require('../services/registrationSettlement')
 
@@ -420,9 +420,10 @@ async function withdrawEntry(req, res) {
           dedupeKey: `${memberId}:${event._id}:${found._id}:Withdrawn`,
         }], { session })
       }
-      return found
+      return { found, wasConfirmed, clock: festival.clock }
     })
-    return res.json({ entry })
+    if (entry.wasConfirmed) await settleOpenEvents(entry.clock)
+    return res.json({ entry: entry.found })
   } catch (error) {
     if (error.statusCode) return res.status(error.statusCode).json({ message: error.message })
     throw error

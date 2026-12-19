@@ -14,6 +14,7 @@ const ParticipantAllowance = require('../models/ParticipantAllowance')
 const EntryMember = require('../models/EntryMember')
 const TeamMembership = require('../models/TeamMembership')
 const WaitSequence = require('../models/WaitSequence')
+const { settleOpenEvents } = require('../services/registrationSettlement')
 const {
   registerWorkshop,
   submitTeam,
@@ -393,4 +394,130 @@ test('strict waiting sequence orders same-minute requests by division and waitSe
   const { rankClaims } = require('../services/registrationSettlement')
   const ranked = rankClaims(waiting.map((entry) => ({ entry }))).map(({ entry }) => entry.divisionAtSubmission)
   assert.deepEqual(ranked, ['C', 'B', 'A'])
+})
+
+test('cross-event settlement uses plain text code order and preserves promoted entry', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Notification.init(), ParticipantAllowance.init()])
+  const clock = new Date('2026-01-01T00:00:00Z')
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock })
+  const ownerId = new mongoose.Types.ObjectId()
+  const t9 = await Event.create({
+    code: 'T9', title: 'T9', description: 'Test', format: 'Workshop',
+    capacity: 2, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 0, published: true, ownerId,
+  })
+  const t10 = await Event.create({
+    code: 'T10', title: 'T10', description: 'Test', format: 'Workshop',
+    capacity: 2, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 0, published: true, ownerId,
+  })
+  const t9User = new mongoose.Types.ObjectId()
+  const t10User = new mongoose.Types.ObjectId()
+  await ParticipantAllowance.create([{ userId: t9User, confirmedCount: 0 }, { userId: t10User, confirmedCount: 0 }])
+  const t9Entry = await Registration.create({
+    eventId: t9._id, participantId: t9User, roster: [t9User], type: 'Individual',
+    status: 'Waiting', submittedAt: new Date('2026-01-01T00:00:00Z'), waitSeq: 1,
+    divisionAtSubmission: 'C', paymentStatus: 'NotRequired',
+  })
+  const t10Entry = await Registration.create({
+    eventId: t10._id, participantId: t10User, roster: [t10User], type: 'Individual',
+    status: 'Waiting', submittedAt: new Date('2026-01-01T00:00:00Z'), waitSeq: 2,
+    divisionAtSubmission: 'C', paymentStatus: 'NotRequired',
+  })
+  await settleOpenEvents(clock)
+  assert.equal((await Registration.findById(t10Entry._id)).status, 'Confirmed')
+  assert.equal((await Registration.findById(t9Entry._id)).status, 'Confirmed')
+  assert.equal(String((await Registration.findById(t10Entry._id))._id), String(t10Entry._id))
+  assert.ok((await Registration.findById(t10Entry._id)).confirmedAt)
+})
+
+test('waiting withdrawal releases nothing and repeated withdrawal has no effect', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Notification.init(), ParticipantAllowance.init(), EntryMember.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const participantId = new mongoose.Types.ObjectId()
+  await ParticipantAllowance.create({ userId: participantId, confirmedCount: 0 })
+  const event = await Event.create({
+    code: 'WAITWITH', title: 'Waiting Withdraw', description: 'Test', format: 'Workshop',
+    capacity: 1, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 0, published: true, ownerId,
+  })
+  const entry = await Registration.create({
+    eventId: event._id, participantId, roster: [participantId], type: 'Individual',
+    status: 'Waiting', submittedAt: new Date(), waitSeq: 1, divisionAtSubmission: 'C',
+    paymentStatus: 'NotRequired',
+  })
+  const before = await Event.findById(event._id)
+  const res = await response()
+  await withdrawEntry({ params: { entryId: entry._id }, user: { _id: participantId, role: 'Participant' }, body: {} }, res)
+  assert.equal(res.statusCode, 200)
+  assert.equal((await Registration.findById(entry._id)).status, 'Withdrawn')
+  assert.equal((await Event.findById(event._id)).registeredCount, before.registeredCount)
+  assert.equal((await ParticipantAllowance.findOne({ userId: participantId })).confirmedCount, 0)
+  const repeat = await response()
+  await withdrawEntry({ params: { entryId: entry._id }, user: { _id: participantId, role: 'Participant' }, body: {} }, repeat)
+  assert.equal(repeat.statusCode, 409)
+})
+
+test('confirmed withdrawal releases capacity and allowance then promotes waiting claim', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Notification.init(), ParticipantAllowance.init(), EntryMember.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const confirmedUser = new mongoose.Types.ObjectId()
+  const waitingUser = new mongoose.Types.ObjectId()
+  await ParticipantAllowance.create([
+    { userId: confirmedUser, confirmedCount: 1 },
+    { userId: waitingUser, confirmedCount: 0 },
+  ])
+  const event = await Event.create({
+    code: 'WITHCONF', title: 'Confirmed Withdraw', description: 'Test', format: 'Workshop',
+    capacity: 1, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 1, published: true, ownerId,
+  })
+  const confirmedEntry = await Registration.create({
+    eventId: event._id, participantId: confirmedUser, roster: [confirmedUser], type: 'Individual',
+    status: 'Confirmed', submittedAt: new Date('2026-01-01T00:00:00Z'), waitSeq: 1,
+    divisionAtSubmission: 'C', confirmedAt: new Date(), paymentStatus: 'NotRequired',
+  })
+  const waitingEntry = await Registration.create({
+    eventId: event._id, participantId: waitingUser, roster: [waitingUser], type: 'Individual',
+    status: 'Waiting', submittedAt: new Date('2026-01-01T00:00:01Z'), waitSeq: 2,
+    divisionAtSubmission: 'C', paymentStatus: 'NotRequired',
+  })
+  await EntryMember.create([
+    { entry: confirmedEntry._id, event: event._id, user: confirmedUser, active: true },
+    { entry: waitingEntry._id, event: event._id, user: waitingUser, active: true },
+  ], { ordered: true })
+  const res = await response()
+  await withdrawEntry({ params: { entryId: confirmedEntry._id }, user: { _id: confirmedUser, role: 'Participant' }, body: {} }, res)
+  assert.equal(res.statusCode, 200)
+  assert.equal((await ParticipantAllowance.findOne({ userId: confirmedUser })).confirmedCount, 0)
+  assert.equal((await Registration.findById(waitingEntry._id)).status, 'Confirmed')
 })

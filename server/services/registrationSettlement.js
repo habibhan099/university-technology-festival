@@ -5,6 +5,7 @@ const Invitation = require('../models/Invitation')
 const Notification = require('../models/Notification')
 const User = require('../models/User')
 const Festival = require('../models/Festival')
+const ParticipantAllowance = require('../models/ParticipantAllowance')
 const { runTransaction } = require('../utils/transactions')
 
 async function notify(recipientId, eventId, entryId, action, message) {
@@ -57,7 +58,9 @@ async function claimRoster(entry) {
 
 async function claimEligible(entry) {
   for (const memberId of await claimRoster(entry)) {
-    if (await confirmedCount(memberId) >= 5) return false
+    const allowance = await ParticipantAllowance.findOne({ userId: memberId }).catch(() => null)
+    if (allowance && allowance.confirmedCount >= 5) return false
+    if (!allowance && await confirmedCount(memberId) >= 5) return false
   }
   return true
 }
@@ -102,8 +105,15 @@ async function settleEvent(event, clock) {
         break
       }
       claimed.status = 'Confirmed'
-      claimed.confirmedAt = new Date()
+      claimed.confirmedAt = new Date(clock)
       await claimed.save({ session })
+      for (const memberId of await claimRoster(entry)) {
+        await ParticipantAllowance.updateOne(
+          { userId: memberId },
+          { $inc: { confirmedCount: 1 } },
+          { session },
+        )
+      }
       for (const memberId of await claimRoster(entry)) {
         await Notification.create([{
           recipientId: memberId,
@@ -124,7 +134,9 @@ async function settleEvent(event, clock) {
 async function settleOpenEvents(clock) {
   const events = await Event.find({ published: true })
   const open = events.filter((event) => isOpen(event, clock))
-  open.sort((a, b) => a.capacity - b.capacity || a.code.localeCompare(b.code))
+  open.sort((a, b) =>
+    a.capacity - b.capacity ||
+    (a.code < b.code ? -1 : a.code > b.code ? 1 : 0))
   for (const event of open) await settleEvent(event, clock)
 }
 

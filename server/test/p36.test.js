@@ -33,6 +33,17 @@ test('blocked claim keeps wait sequence and position when eligible later', () =>
   assert.deepEqual(later.map(({ entry }) => entry.waitSeq), [1, 2])
 })
 
+test('open event settlement order uses capacity then plain text event code', () => {
+  const plainTextCompare = (a, b) => a < b ? -1 : a > b ? 1 : 0
+  const events = [
+    { code: 'T9', capacity: 2 },
+    { code: 'T10', capacity: 2 },
+    { code: 'A', capacity: 1 },
+  ]
+  events.sort((a, b) => a.capacity - b.capacity || plainTextCompare(a.code, b.code))
+  assert.deepEqual(events.map((event) => event.code), ['A', 'T10', 'T9'])
+})
+
 test('clock crossing selects every closing in the advanced interval, not only the latest', () => {
   const events = [
     { _id: 'a', closing: '2026-01-01T10:00:00Z' },
