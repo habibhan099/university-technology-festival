@@ -646,3 +646,39 @@ test('captain cannot leave without transfer and leave is blocked when locked', {
   await leaveTeam({ params: { teamId: team._id }, user: { _id: memberId } }, memberLeave)
   assert.equal(memberLeave.statusCode, 400)
 })
+
+test('forming a team expires participant pending invitations for the competition', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Team.init(), TeamMembership.init(), Invitation.init(), Notification.init(), User.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const otherCaptainId = new mongoose.Types.ObjectId()
+  const targetId = new mongoose.Types.ObjectId()
+  await User.create([
+    { _id: otherCaptainId, name: 'Other Captain', email: 'other-captain@example.com', passwordHash: 'x', role: 'Participant', academicDivision: 'C' },
+    { _id: targetId, name: 'Target', email: 'target@example.com', passwordHash: 'x', role: 'Participant', academicDivision: 'B' },
+  ])
+  const event = await Event.create({
+    code: 'FORM', title: 'Formation', description: 'Test', format: 'Competition',
+    capacity: 5, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), published: true, ownerId,
+  })
+  const otherTeam = await Team.create({ name: 'Other Team', eventId: event._id, captainId: otherCaptainId, memberIds: [otherCaptainId] })
+  await TeamMembership.create({ team: otherTeam._id, competition: event._id, member: otherCaptainId, active: true })
+  const pending = await Invitation.create({ eventId: event._id, teamId: otherTeam._id, senderId: otherCaptainId, recipientId: targetId, status: 'Pending' })
+  const form = await response()
+  await createTeam({ params: { code: event.code }, user: { _id: targetId }, body: { name: 'Target Team' } }, form)
+  assert.equal(form.statusCode, 201)
+  const expired = await Invitation.findById(pending._id)
+  assert.equal(expired.status, 'Expired')
+  assert.equal(expired.outcome, 'Expired')
+  assert.ok(expired.respondedAt)
+})
