@@ -2,6 +2,7 @@ const mongoose = require('mongoose')
 const Event = require('../models/Event')
 const Festival = require('../models/Festival')
 const Registration = require('../models/Registration')
+const ParticipantAllowance = require('../models/ParticipantAllowance')
 const { getFestival } = require('../models/store')
 const { parsePakistanDate, parsePakistanDateTime } = require('../utils/date')
 const { getEventState, competitionRuleAllows } = require('../utils/eventRules')
@@ -212,17 +213,32 @@ async function getEvent(req, res) {
     return res.status(403).json({ message: 'Access is not allowed.' })
   }
   const festival = await getFestival()
-  const registration = req.user?.role === 'Participant'
-    ? await Registration.findOne({ eventId: event._id, participantId: req.user._id })
-      .select('paymentStatus')
-      .lean()
+  const participantRegistration = req.user?.role === 'Participant'
+    ? await Registration.findOne({
+        eventId: event._id,
+        $or: [{ participantId: req.user._id }, { roster: req.user._id }],
+        status: { $in: ['Confirmed', 'Waiting'] },
+      }).lean()
     : null
+  const occupied = await Registration.countDocuments({ eventId: event._id, status: 'Confirmed' })
+  const queueSize = await Registration.countDocuments({ eventId: event._id, status: 'Waiting' })
+  const allowanceRecord = req.user?.role === 'Participant'
+    ? await ParticipantAllowance.findOne({ userId: req.user._id })
+    : null
+  const allowance = allowanceRecord
+    ? allowanceRecord.confirmedCount
+    : await Registration.countDocuments({ status: 'Confirmed', roster: req.user._id })
   return res.json({
     ...eventPublic(event, festival.clock, true),
+    vacancies: Math.max(0, event.capacity - occupied),
+    occupied,
+    queueSize,
     ...(req.user?.role === 'Participant'
       ? {
-          registered: Boolean(registration),
-          paymentStatus: registration?.paymentStatus || null,
+          registered: Boolean(participantRegistration),
+          myStatus: participantRegistration?.status || null,
+          remainingAllowance: Math.max(0, 5 - allowance),
+          paymentStatus: participantRegistration?.paymentStatus || null,
         }
       : {}),
   })
@@ -298,6 +314,12 @@ async function registerForEvent(req, res) {
         [{
           eventId: event._id,
           participantId: req.user._id,
+          roster: [req.user._id],
+          type: 'Individual',
+          status: 'Confirmed',
+          activeKey: `event:${event._id}:participant:${req.user._id}`,
+          submittedAt: new Date(),
+          confirmedAt: new Date(),
           paymentStatus,
         }],
         { session },

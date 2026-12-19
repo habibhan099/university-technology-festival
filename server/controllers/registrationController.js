@@ -545,7 +545,19 @@ async function myTeams(req, res) {
     .populate('teamId', 'name')
     .populate('recipientId', 'name email')
     .sort({ createdAt: -1 })
-  return res.json({ teams, sent })
+  const summaries = await Promise.all(teams.map(async (team) => {
+    const event = await Event.findById(team.eventId).select('code')
+    const entry = await Registration.findOne({ teamId: team._id }).sort({ createdAt: -1 })
+    const outstanding = await Invitation.find({ teamId: team._id, status: 'Pending' })
+      .populate('recipientId', 'name email')
+    return {
+      ...team.toObject(),
+      competitionCode: event?.code || '',
+      outstandingInvitations: outstanding,
+      registrationStatus: entry?.status || 'Not submitted',
+    }
+  }))
+  return res.json({ teams: summaries, sent })
 }
 
 async function teamDetails(req, res) {

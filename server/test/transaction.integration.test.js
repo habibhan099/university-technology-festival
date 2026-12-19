@@ -19,6 +19,7 @@ const User = require('../models/User')
 const RevokedToken = require('../models/RevokedToken')
 const { signIn: authSignIn, logout: authLogout } = require('../controllers/authController')
 const { advanceClock } = require('../controllers/festivalController')
+const { getEvent } = require('../controllers/eventController')
 const { authorize } = require('../middleware/auth')
 const { ownerEventRegistrations } = require('../controllers/registrationController')
 const { settleOpenEvents } = require('../services/registrationSettlement')
@@ -948,6 +949,41 @@ test('registration and withdrawal actions are rejected after closing', { timeout
   await withdrawEntry({ params: { entryId: entry._id }, user: { _id: participantId }, body: {} }, withdrawRes)
   assert.equal(withdrawRes.statusCode, 400)
   assert.equal(await Registration.countDocuments({}), beforeRegistrations)
+})
+
+test('participant event view reports vacancies queue status and allowance', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), ParticipantAllowance.init(), User.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-02', clock: new Date('2026-01-01T18:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const participant = await User.create({ name: 'View User', email: 'view-user@example.com', passwordHash: 'x', role: 'Participant', academicDivision: 'C' })
+  await ParticipantAllowance.create({ userId: participant._id, confirmedCount: 2 })
+  const event = await Event.create({
+    code: 'VIEW', title: 'View', description: 'Test', format: 'Workshop',
+    capacity: 3, fee: 0, opening: new Date('2025-12-31T18:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 2, published: true, ownerId,
+  })
+  await Registration.create([
+    { eventId: event._id, participantId: participant._id, roster: [participant._id], type: 'Individual', status: 'Waiting', submittedAt: new Date(), paymentStatus: 'NotRequired' },
+  ])
+  await Registration.create([
+    { eventId: event._id, participantId: new mongoose.Types.ObjectId(), roster: [new mongoose.Types.ObjectId()], type: 'Individual', status: 'Confirmed', submittedAt: new Date(), paymentStatus: 'NotRequired' },
+  ])
+  const res = await response()
+  await getEvent({ params: { code: event.code }, user: { _id: participant._id, role: 'Participant', id: participant._id.toString() } }, res)
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.body.vacancies, 2)
+  assert.equal(res.body.queueSize, 1)
+  assert.equal(res.body.myStatus, 'Waiting')
+  assert.equal(res.body.remainingAllowance, 3)
 })
 
 test('organizer cannot view or withdraw another organizer event', { timeout: 180000 }, async (t) => {

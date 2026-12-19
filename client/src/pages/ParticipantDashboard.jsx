@@ -101,9 +101,11 @@ export default function ParticipantDashboard() {
       </div>
       {teams.map((team) => (
         <article className="panel" key={team._id} style={{ marginBottom: 12 }}>
-          <strong>{team.eventId?.code} — {team.name}</strong>
+          <strong>{team.competitionCode || team.eventId?.code} — {team.name}</strong>
           <p>Captain: {team.captainId?.name} · Status: {team.status}</p>
           <p>Members: {team.memberIds.map((member) => member.name).join(', ')}</p>
+          <p>Registration: {team.registrationStatus}</p>
+          <p>Outstanding invitations: {(team.outstandingInvitations || []).map((invitation) => invitation.recipientId?.name || invitation.recipientId?.email).join(', ') || 'None'}</p>
         </article>
       ))}
       {!teams.length && <div className="empty-state"><p>No teams.</p></div>}
