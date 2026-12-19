@@ -11,12 +11,15 @@ const Notification = require('../models/Notification')
 const Team = require('../models/Team')
 const Invitation = require('../models/Invitation')
 const ParticipantAllowance = require('../models/ParticipantAllowance')
+const EntryMember = require('../models/EntryMember')
+const TeamMembership = require('../models/TeamMembership')
 const {
   registerWorkshop,
   submitTeam,
   withdrawEntry,
   respondInvitation,
   revokeInvitation,
+  createTeam,
   leaveTeam,
   transferCaptain,
 } = require('../controllers/registrationController')
@@ -293,4 +296,61 @@ test('simultaneous teams sharing a member cannot exceed allowance', { timeout: 1
   assert.ok(sharedAllowance.confirmedCount <= 5)
   assert.equal(await Registration.countDocuments({ eventId: event._id, roster: sharedId, status: 'Confirmed' }), sharedAllowance.confirmedCount - 4)
   assert.ok(results.some((status) => status === 201))
+})
+
+test('EntryMember prevents duplicate workshop and team active entries', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Registration.init(), Notification.init(), ParticipantAllowance.init(), EntryMember.init(), Team.init(), TeamMembership.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const participantId = new mongoose.Types.ObjectId()
+  const event = await Event.create({
+    code: 'DUP', title: 'Duplicate', description: 'Test', format: 'Workshop',
+    capacity: 10, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), registeredCount: 0, published: true, ownerId,
+  })
+  const results = await Promise.all(Array.from({ length: 8 }, async () => {
+    const res = await response()
+    await registerWorkshop({ params: { code: event.code }, user: { _id: participantId } }, res)
+    return res.statusCode
+  }))
+  assert.equal(results.filter((status) => status === 201).length, 1)
+  assert.equal(await Registration.countDocuments({ eventId: event._id, participantId, status: { $in: ['Confirmed', 'Waiting'] } }), 1)
+  assert.equal(await EntryMember.countDocuments({ event: event._id, user: participantId, active: true }), 1)
+})
+
+test('TeamMembership prevents one participant in two competition teams', { timeout: 180000 }, async (t) => {
+  replSet = await MongoMemoryReplSet.create({
+    instanceOpts: [{ launchTimeout: 120000 }],
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  })
+  await mongoose.connect(replSet.getUri())
+  t.after(async () => {
+    await mongoose.disconnect()
+    await replSet.stop()
+  })
+  await Promise.all([Event.init(), Festival.init(), Team.init(), TeamMembership.init()])
+  await Festival.create({ _id: 'festival', title: 'Festival', firstDate: '2026-01-01', clock: new Date('2026-01-01T00:00:00Z') })
+  const ownerId = new mongoose.Types.ObjectId()
+  const participantId = new mongoose.Types.ObjectId()
+  const event = await Event.create({
+    code: 'ONE', title: 'One Team', description: 'Test', format: 'Competition',
+    capacity: 5, fee: 0, opening: new Date('2025-01-01T00:00:00Z'),
+    closing: new Date('2027-01-01T00:00:00Z'), published: true, ownerId,
+  })
+  const first = await response()
+  await createTeam({ params: { code: event.code }, user: { _id: participantId }, body: { name: 'First' } }, first)
+  const second = await response()
+  await createTeam({ params: { code: event.code }, user: { _id: participantId }, body: { name: 'Second' } }, second)
+  assert.equal(first.statusCode, 201)
+  assert.equal(second.statusCode, 409)
+  assert.equal(await TeamMembership.countDocuments({ competition: event._id, member: participantId, active: true }), 1)
 })
